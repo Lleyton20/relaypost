@@ -1,0 +1,25 @@
+{
+  "name": "relaypost",
+  "version": "0.1.0",
+  "description": "Reliable webhook delivery service with signing, retries, and dead-letter replay",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "tsx src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test test/*.test.ts",
+    "demo": "tsx examples/demo.ts",
+    "receiver": "tsx examples/receiver.ts"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "fastify": "^5.12.9"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.16",
+    "typescript": "^7.0.2"
+  }
+}

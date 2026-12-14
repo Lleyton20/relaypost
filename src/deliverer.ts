@@ -2,6 +2,7 @@ import type { Config } from "./config.js";
 import { silentLogger, type Logger } from "./logger.js";
 import { backoffDelayMs } from "./backoff.js";
 import { signPayload } from "./signing.js";
+import { validateEndpointUrl, type ResolveFn } from "./ssrf.js";
 import type { Delivery, Store } from "./store.js";
 
 export type FetchFn = typeof fetch;
@@ -11,6 +12,8 @@ export interface DelivererOptions {
   random?: () => number;
   now?: () => number;
   log?: Logger;
+  /** DNS resolver override (tests); defaults to real DNS lookups. */
+  resolveFn?: ResolveFn;
 }
 
 /**
@@ -30,6 +33,7 @@ export class Deliverer {
   private readonly random: () => number;
   private readonly now: () => number;
   private readonly log: Logger;
+  private readonly resolveFn?: ResolveFn;
 
   constructor(
     private readonly store: Store,
@@ -40,6 +44,7 @@ export class Deliverer {
     this.random = options.random ?? Math.random;
     this.now = options.now ?? Date.now;
     this.log = options.log ?? silentLogger;
+    this.resolveFn = options.resolveFn;
   }
 
   start(): void {
@@ -97,9 +102,33 @@ export class Deliverer {
     let statusCode: number | null = null;
     let error: string | null = null;
 
+    // SSRF re-check on every attempt: DNS is re-resolved here, not only
+    // at registration, so a hostname that has rebound to a private
+    // address since the endpoint was created is blocked before any
+    // request leaves the process. A blocked target is recorded as a
+    // failed attempt (and eventually dead-letters like any other
+    // undeliverable endpoint) — the request is never sent.
+    const check = await validateEndpointUrl(endpoint.url, {
+      allowPrivateEndpoints: this.config.allowPrivateEndpoints,
+      resolveFn: this.resolveFn,
+    });
+    if (!check.ok) {
+      error = `ssrf_blocked: ${check.error}`;
+      this.log("warn", "delivery_blocked_ssrf", {
+        eventId: event.id,
+        deliveryId: delivery.id,
+        endpointId: endpoint.id,
+        reason: check.error,
+      });
+    }
+
     try {
+      if (error !== null) throw new Error(error);
       const response = await this.fetchFn(endpoint.url, {
         method: "POST",
+        // Never follow redirects: a public URL could redirect into the
+        // private network. A 3xx is recorded as a failed attempt.
+        redirect: "manual",
         headers: {
           "content-type": "application/json",
           "x-relaypost-event-id": event.id,

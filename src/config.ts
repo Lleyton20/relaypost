@@ -7,6 +7,15 @@ export interface Config {
   backoffCapMs: number;
   deliveryTimeoutMs: number;
   pollIntervalMs: number;
+  /** Local-dev opt-out: allow endpoint URLs on private/loopback hosts.
+   *  Off by default — production must leave it off (SSRF protection). */
+  allowPrivateEndpoints: boolean;
+}
+
+function boolFromEnv(name: string, fallback: boolean): boolean {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  return raw === "1" || raw.toLowerCase() === "true";
 }
 
 function intFromEnv(name: string, fallback: number): number {
@@ -29,6 +38,7 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     backoffCapMs: intFromEnv("RELAYPOST_BACKOFF_CAP_MS", 60_000),
     deliveryTimeoutMs: intFromEnv("RELAYPOST_DELIVERY_TIMEOUT_MS", 5000),
     pollIntervalMs: intFromEnv("RELAYPOST_POLL_INTERVAL_MS", 250),
+    allowPrivateEndpoints: boolFromEnv("RELAYPOST_ALLOW_PRIVATE_ENDPOINTS", false),
     ...overrides,
   };
 }

@@ -2,7 +2,13 @@ import Fastify, { type FastifyInstance } from "fastify";
 import type { Config } from "./config.js";
 import { silentLogger, type Logger } from "./logger.js";
 import { toPrometheus } from "./metrics.js";
+import { validateEndpointUrl, type ResolveFn } from "./ssrf.js";
 import type { DeliveryStatus, Store } from "./store.js";
+
+export interface AppOptions {
+  /** DNS resolver override (tests); defaults to real DNS lookups. */
+  resolveFn?: ResolveFn;
+}
 
 interface CreateEndpointBody {
   url?: unknown;
@@ -14,16 +20,12 @@ interface PublishEventBody {
   payload?: unknown;
 }
 
-function isValidHttpUrl(value: string): boolean {
-  try {
-    const url = new URL(value);
-    return url.protocol === "http:" || url.protocol === "https:";
-  } catch {
-    return false;
-  }
-}
-
-export function buildApp(store: Store, config: Config, log: Logger = silentLogger): FastifyInstance {
+export function buildApp(
+  store: Store,
+  config: Config,
+  log: Logger = silentLogger,
+  options: AppOptions = {},
+): FastifyInstance {
   const app = Fastify({ logger: false });
 
   // Everything except /health requires the API key. A single shared key is
@@ -81,8 +83,18 @@ export function buildApp(store: Store, config: Config, log: Logger = silentLogge
   // --- endpoints -----------------------------------------------------------
   app.post<{ Body: CreateEndpointBody }>("/endpoints", async (request, reply) => {
     const { url, eventTypes } = request.body ?? {};
-    if (typeof url !== "string" || !isValidHttpUrl(url)) {
+    if (typeof url !== "string") {
       return reply.code(400).send({ error: "url must be a valid http(s) URL" });
+    }
+    // SSRF guard: the URL is resolved and every address must be public
+    // before the endpoint is stored. The deliverer re-checks at delivery
+    // time, so a later DNS change (rebinding) is caught too.
+    const check = await validateEndpointUrl(url, {
+      allowPrivateEndpoints: config.allowPrivateEndpoints,
+      resolveFn: options.resolveFn,
+    });
+    if (!check.ok) {
+      return reply.code(400).send({ error: check.error });
     }
     const types =
       eventTypes === undefined ? ["*"] : eventTypes;

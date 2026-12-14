@@ -16,6 +16,9 @@ const config = loadConfig({
   port: 0,
   apiKey: "demo-key",
   dbPath: ":memory:",
+  // The demo receiver runs on 127.0.0.1 in this same process, so the demo
+  // explicitly opts into private endpoints. Production leaves this off.
+  allowPrivateEndpoints: true,
   maxAttempts: 5,
   backoffBaseMs: 300,
   backoffCapMs: 2000,

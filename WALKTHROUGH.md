@@ -106,10 +106,23 @@ concurrency limit. I kept it sequential for simplicity and correctness of
 the attempt log; it's the first thing I'd change.
 
 **"How do you prevent SSRF — someone registering http://169.254.169.254?"**
-Honestly: this version doesn't, and the README says so. Production would
-resolve the hostname, block private/loopback/link-local ranges, re-check
-after redirects (or disable redirects), and pin the resolved IP to prevent
-DNS-rebinding. Good question to raise yourself before they do.
+Two checks, because one check has a hole. At registration the URL is
+validated: http(s) only, no credentials in the URL, no localhost/.local
+names, literal IPs must be public (loopback, private, link-local —
+169.254.169.254 is link-local — CGNAT, multicast, and documentation
+ranges are all blocked, IPv6 included, with IPv4-mapped IPv6 judged by
+its embedded address), and hostnames are resolved with *every* answer
+required to be public. Then the deliverer re-resolves and re-checks on
+every attempt, so a hostname that was public at registration and later
+rebinds to a private address is blocked before any request is sent —
+the attempt is recorded as `ssrf_blocked` and dead-letters normally.
+Redirects are never followed (a 3xx is just a failed attempt), so a
+public URL can't bounce a delivery into the LAN. The honest residual:
+the check resolves DNS, then `fetch` resolves again to connect — the
+production hardening step is pinning the connection to the validated
+address. Local development opts out explicitly
+(`RELAYPOST_ALLOW_PRIVATE_ENDPOINTS=1`); the demo uses that for its
+in-process receiver, and it never applies to scheme/credential rules.
 
 **"Why not just use a queue library / BullMQ / SQS?"**
 For a production team, probably should. Building the core by hand was the
@@ -140,23 +153,27 @@ computed from the attempt log in SQLite — the same table that records
 retries — so they can't drift from reality.
 
 **"What did you test, and how?"**
-30 tests: unit tests for signing (tamper, wrong secret, replay window) and
+38 tests: unit tests for signing (tamper, wrong secret, replay window) and
 backoff (ceiling, cap, jitter spread); API tests via Fastify injection
-(auth, validation, fan-out, idempotency, replay conflicts); and delivery
+(auth, validation, fan-out, idempotency, replay conflicts); delivery
 tests against a real local HTTP server that fails on cue — retry-then-
 succeed, dead-letter after budget, replay reviving with history preserved,
 connection-refused recorded as an attempt; metrics percentiles/rates/
-windows/Prometheus and JSON log shape. No mocking of the HTTP layer in
-delivery tests, because that's the part most likely to lie to you.
+windows/Prometheus and JSON log shape; and SSRF tests with a stubbed
+resolver — IP range classification, registration blocking, a rebinding
+hostname blocked at delivery time with zero requests sent, and redirects
+recorded but never followed. No mocking of the HTTP layer in delivery
+tests, because that's the part most likely to lie to you.
 
 **"What's the weakest part?"**
-Sequential worker + no SSRF protection + single shared API key. All three
-are documented in the README's limitations rather than hidden — knowing
-where your system breaks is part of engineering it.
+Sequential worker + single shared API key + the SSRF check-then-connect
+DNS race (validated-address pinning not implemented). All are documented
+in the README's limitations rather than hidden — knowing where your
+system breaks is part of engineering it.
 
 ## Numbers you can honestly cite
 
-- 30 automated tests, all passing; CI runs typecheck + tests on push.
+- 38 automated tests, all passing; CI runs typecheck + tests on push.
 - Demo: flaky receiver fails twice, third attempt succeeds; duplicate
   publish with the same idempotency key is deduplicated.
 - Default retry budget: 5 attempts, backoff base 1s, cap 60s, full jitter.

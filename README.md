@@ -22,6 +22,11 @@ are no native dependencies). Requires Node 22+.
 - **Observable** — structured JSON logs (one object per line) and a
   `/metrics` endpoint: delivery/attempt success rates, latency
   percentiles, dead-letter count, per-endpoint health, Prometheus format
+- **SSRF-guarded** — endpoint URLs are checked at registration and
+  re-checked on every delivery attempt: private/loopback/link-local
+  targets (including cloud metadata), local names, and URL credentials
+  are rejected, DNS answers must be entirely public, and redirects are
+  never followed
 
 ## Why this exists
 
@@ -68,7 +73,7 @@ one structured JSON log line, and `/metrics` summarizes the run.
 npm install
 npm run demo     # self-contained: boots RelayPost + a flaky receiver,
                  # publishes an event, retries until it lands
-npm test         # 30 tests
+npm test         # 38 tests
 ```
 
 Run the service itself:
@@ -171,12 +176,49 @@ healthy, and if not, which receiver is the problem?" without reading code:
   alerts don't fire on "no data yet"). Behind the API key — it exposes
   endpoint URLs and health.
 
+## SSRF protection
+
+RelayPost POSTs to URLs its callers choose, so an unchecked endpoint
+could aim deliveries at the host's own network — the cloud metadata
+service, loopback admin panels, private LAN services. The guard
+(`src/ssrf.ts`) runs twice:
+
+1. **At registration** — non-http(s) schemes, URLs with credentials,
+   `localhost`/`.local` names, and literal private/loopback/link-local/
+   multicast/documentation IPs are rejected; hostnames are resolved and
+   *every* returned address must be public (a mixed answer is rejected).
+2. **At delivery time** — DNS is re-resolved and re-checked on every
+   attempt, so a hostname that was public at registration cannot later
+   rebind to a private address. Redirects are never followed (a 3xx is
+   recorded as a failed attempt), closing the redirect-into-the-LAN path.
+
+Real responses under the default configuration:
+
+```text
+POST /endpoints {"url":"http://169.254.169.254/latest/meta-data"}
+-> 400 {"error":"url host is a non-public IP address"}
+POST /endpoints {"url":"http://localhost:4000/hook"}
+-> 400 {"error":"url host must not be localhost or a local-network name"}
+```
+
+Local development against a receiver on the same machine opts out
+explicitly with `RELAYPOST_ALLOW_PRIVATE_ENDPOINTS=1` (the demo does
+this for its in-process receiver). That skips the IP/DNS checks only —
+scheme and credential rules always apply. **Honest residual risk:** the
+deliverer re-resolves for the check, then `fetch` resolves again to
+connect; a determined attacker racing DNS between the two lookups is
+the remaining gap, and the production hardening step is pinning the
+connection to the validated address. Blocked deliveries are recorded as
+failed attempts (`ssrf_blocked: …`) and dead-letter like any other
+undeliverable endpoint — the request is never sent.
+
 ## Configuration
 
 See [`.env.example`](.env.example). The knobs that matter:
 `RELAYPOST_API_KEY`, `RELAYPOST_DB`, `RELAYPOST_MAX_ATTEMPTS`,
 `RELAYPOST_BACKOFF_BASE_MS`, `RELAYPOST_BACKOFF_CAP_MS`,
-`RELAYPOST_DELIVERY_TIMEOUT_MS`, `RELAYPOST_POLL_INTERVAL_MS`.
+`RELAYPOST_DELIVERY_TIMEOUT_MS`, `RELAYPOST_POLL_INTERVAL_MS`,
+`RELAYPOST_ALLOW_PRIVATE_ENDPOINTS` (local dev only, see above).
 
 ## Design decisions & tradeoffs
 
@@ -204,8 +246,9 @@ See [`.env.example`](.env.example). The knobs that matter:
 
 This is a focused, single-node implementation of the delivery core. It does
 not include: multi-tenancy, endpoint health dashboards or alerting, payload
-schema validation, ordering guarantees across events, or SSRF protection for
-endpoint URLs (a production version must block private/loopback targets).
+schema validation, or ordering guarantees across events. SSRF protection
+is included (see above) with one named residual risk: validated-address
+pinning is not implemented, so the check-then-connect DNS race remains.
 Those are deliberate cuts, listed here rather than hidden.
 
 ## Tests
@@ -215,13 +258,16 @@ npm test           # node:test via tsx
 npm run typecheck
 ```
 
-30 tests cover signature round-trip/tampering/replay-window, backoff
+38 tests cover signature round-trip/tampering/replay-window, backoff
 ceilings/cap/jitter spread, API auth, endpoint validation, subscription
 fan-out, idempotent publish, retry-then-succeed, dead-letter + replay with
-history preserved, network-error attempts, the attempt-log API, and
+history preserved, network-error attempts, the attempt-log API,
 observability (percentiles, null-not-zero rates, status-class breakdown,
-per-endpoint health, window filtering, Prometheus rendering, JSON logs).
-Delivery tests run against a real local HTTP receiver, not mocks.
+per-endpoint health, window filtering, Prometheus rendering, JSON logs),
+and SSRF (IPv4/IPv6 range classification incl. IPv4-mapped addresses,
+registration blocking, DNS-rebinding blocked at delivery time, redirects
+never followed). Delivery tests run against a real local HTTP receiver,
+not mocks.
 
 ## Project layout
 
@@ -235,6 +281,7 @@ src/
   deliverer.ts  polling delivery worker
   logger.ts     structured JSON logging
   metrics.ts    percentiles + Prometheus exposition
+  ssrf.ts       endpoint-URL SSRF guard (registration + delivery re-check)
   app.ts        Fastify HTTP API
   index.ts      entrypoint
 examples/

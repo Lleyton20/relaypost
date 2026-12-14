@@ -1,0 +1,150 @@
+# RelayPost — walkthrough
+
+A plain-English tour so you can explain every part of this project and
+defend the choices in an interview.
+
+## The problem in one sentence
+
+When something happens in your system (an order is created), other systems
+need to hear about it over HTTP — and they might be down, slow, or broken
+when you call, so "fire and forget" loses events.
+
+## The mental model
+
+Think of RelayPost as a post office with a very stubborn mail carrier:
+
+- **Endpoints** are addresses that signed up for certain kinds of mail
+  (event types). Each gets a secret stamp (signing secret) so it can prove
+  a letter really came from us.
+- **Events** are letters. Publishing one letter creates one **delivery**
+  per subscribed address — the letter and all its deliveries are written to
+  the database in a single transaction, so we never store a letter and
+  forget to send it.
+- **The worker** is the carrier. Every 250ms it asks the database "what's
+  due?" and tries to deliver. Success (HTTP 2xx): done. Failure: write down
+  what happened (status code, how long it took, the error), and schedule
+  the next try further in the future. After 5 tries, the letter goes to
+  the **dead-letter** pile, where an operator can **replay** it once the
+  receiver is fixed.
+
+## Why each design choice
+
+**Why sign payloads, and why include a timestamp?**
+Anyone can POST JSON to a receiver's URL and pretend to be us. The HMAC
+signature proves the sender knew the endpoint's secret. Signing
+`"<timestamp>.<body>"` instead of just the body stops replay attacks: an
+attacker who captures a valid request can't resend it next week, because
+the receiver rejects old timestamps and the attacker can't forge a new
+signature for a fresh timestamp.
+
+**Why exponential backoff with jitter?**
+If a receiver is down, retrying every second wastes resources and can keep
+a struggling server down. Doubling the wait each time (1s, 2s, 4s, 8s…)
+backs off politely. Jitter (randomizing within the window) prevents the
+"thundering herd": if 1,000 deliveries fail at once during a bad deploy,
+without jitter all 1,000 retries hit at the same instant.
+
+**Why is the queue a database table instead of Redis/a broker?**
+Durability and simplicity at this scale. Deliveries are rows with a
+`next_attempt_at`; polling an indexed query is plenty fast for a single
+node, survives restarts for free, and the attempt log is just another
+table. The honest tradeoff: SQLite has one writer, so this doesn't scale
+horizontally. The migration path is Postgres with
+`SELECT ... FOR UPDATE SKIP LOCKED` (multiple workers safely claiming
+rows) — and the code isolates all SQL in `store.ts` so that's one file to
+change.
+
+**Why polling instead of setTimeout per delivery?**
+Timers live in memory; a crash loses them and you'd have to rebuild the
+schedule on boot. Polling makes the database the only source of truth —
+restart the process and due deliveries are simply picked up.
+
+**Why at-least-once instead of exactly-once?**
+Exactly-once over HTTP is impossible: if the receiver processes the request
+but the response is lost, the sender can't distinguish "never arrived" from
+"arrived but unacknowledged," so it must retry and risk a duplicate. The
+industry answer is at-least-once + deduplication: every delivery carries
+`x-relaypost-event-id`, and receivers ignore IDs they've already processed.
+
+**Why idempotency keys on publish?**
+The same problem on the other side: if a publisher's request times out, it
+retries — and without a key, we'd store the event twice and deliver
+duplicates. With `Idempotency-Key`, the second publish returns the original
+event and creates nothing.
+
+**Why is the secret shown only once?**
+Same reason API keys are shown once: if the list endpoint returned secrets,
+anyone who compromises a read-only view gets signing keys. The secret is
+returned at creation and never exposed again.
+
+**Why Fastify + node:sqlite?**
+Fastify is fast, typed, and small. `node:sqlite` ships with Node 22+, so
+the project has zero native dependencies — `npm install` just works, which
+matters for anyone cloning it.
+
+## Likely interview questions (with honest answers)
+
+**"What happens if RelayPost crashes mid-delivery?"**
+The attempt either got recorded or it didn't. If the receiver handled the
+request but we crashed before recording, the delivery is still `pending`
+and will be retried — a duplicate the receiver dedupes by event ID. Nothing
+is lost, because state lives in SQLite, not memory.
+
+**"How would you scale this to millions of events/day?"**
+Three steps: (1) Postgres instead of SQLite, workers claim rows with
+`SKIP LOCKED` so many workers run in parallel; (2) partition deliveries by
+endpoint so one slow receiver can't block others (today the worker is
+sequential — a 5s timeout delays everything behind it; that's the first
+real bottleneck); (3) eventually a broker (Kafka/SQS) if ordering or
+throughput demands it, keeping the attempt log in a database.
+
+**"A receiver is slow — 30 seconds per response. What breaks?"**
+Deliveries time out at 5s (configurable) and retry, so a slow-but-working
+receiver may get duplicates. And because the worker is sequential, one slow
+endpoint delays others. Fix: concurrent delivery with a per-endpoint
+concurrency limit. I kept it sequential for simplicity and correctness of
+the attempt log; it's the first thing I'd change.
+
+**"How do you prevent SSRF — someone registering http://169.254.169.254?"**
+Honestly: this version doesn't, and the README says so. Production would
+resolve the hostname, block private/loopback/link-local ranges, re-check
+after redirects (or disable redirects), and pin the resolved IP to prevent
+DNS-rebinding. Good question to raise yourself before they do.
+
+**"Why not just use a queue library / BullMQ / SQS?"**
+For a production team, probably should. Building the core by hand was the
+point: the retry scheduling, signing, and dead-letter semantics are the
+parts a library hides, and now I can explain them. The store/worker split
+means swapping the polling loop for a broker consumer is contained.
+
+**"How are events ordered? Do receivers see them in publish order?"**
+No ordering guarantee — retries mean event B can arrive before event A
+finishes retrying. Webhook systems generally don't guarantee order;
+receivers should use the event timestamp/ID and fetch current state if
+order matters. Guaranteeing order per endpoint would mean serializing
+deliveries per endpoint and blocking on failures — a real tradeoff, not a
+free feature.
+
+**"What did you test, and how?"**
+22 tests: unit tests for signing (tamper, wrong secret, replay window) and
+backoff (ceiling, cap, jitter spread); API tests via Fastify injection
+(auth, validation, fan-out, idempotency, replay conflicts); and delivery
+tests against a real local HTTP server that fails on cue — retry-then-
+succeed, dead-letter after budget, replay reviving with history preserved,
+connection-refused recorded as an attempt. No mocking of the HTTP layer in
+delivery tests, because that's the part most likely to lie to you.
+
+**"What's the weakest part?"**
+Sequential worker + no SSRF protection + single shared API key. All three
+are documented in the README's limitations rather than hidden — knowing
+where your system breaks is part of engineering it.
+
+## Numbers you can honestly cite
+
+- 22 automated tests, all passing; CI runs typecheck + tests on push.
+- Demo: flaky receiver fails twice, third attempt succeeds; duplicate
+  publish with the same idempotency key is deduplicated.
+- Default retry budget: 5 attempts, backoff base 1s, cap 60s, full jitter.
+- No users, no production traffic, no benchmarks — it's a portfolio
+  project that implements the real semantics, and saying so plainly is
+  stronger than inventing scale.

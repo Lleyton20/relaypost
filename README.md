@@ -1,11 +1,24 @@
 # RelayPost
 
-A reliable webhook delivery service: register endpoints, publish events, and
-RelayPost delivers them with HMAC signatures, jittered exponential-backoff
-retries, a full attempt log, and dead-letter replay.
+[![CI](https://github.com/Lleyton20/relaypost/actions/workflows/ci.yml/badge.svg)](https://github.com/Lleyton20/relaypost/actions/workflows/ci.yml)
+
+**Webhooks that actually arrive** — a reliable webhook delivery service.
+Register endpoints, publish events, and RelayPost delivers them with HMAC
+signatures, jittered exponential-backoff retries, a full attempt log, and
+dead-letter replay.
 
 Built with TypeScript, Node.js, Fastify, and SQLite (`node:sqlite`, so there
 are no native dependencies). Requires Node 22+.
+
+- **Signed deliveries** — Stripe-style `t=<unix>,v1=<HMAC-SHA256>` header,
+  replay-window protection, verification helper included
+- **Retries that behave** — exponential backoff with full jitter, per-delivery
+  attempt budget, then dead-letter state with one-call replay
+- **Idempotent publishing** — publisher retries with the same
+  `Idempotency-Key` create nothing new
+- **Full attempt log** — status code, latency, and error for every try,
+  queryable via API
+- **At-least-once, honestly** — event IDs for receiver-side deduplication
 
 ## Why this exists
 
@@ -15,6 +28,34 @@ sender still owes the receiver the event. Production systems (Stripe, GitHub,
 Shopify) solve this with signed payloads, retries with backoff, delivery
 logs, and a way to replay what ultimately failed. RelayPost implements that
 core loop end to end, small enough to read in one sitting.
+
+## Demo (30 seconds)
+
+One command boots RelayPost plus a deliberately flaky receiver that fails
+twice before accepting. Real output (IDs shortened):
+
+```bash
+npm install
+npm run demo
+```
+
+```text
+[demo] registered endpoint ep_b38cd5a4-…
+[demo] published event evt_c0368d7c-…
+[demo] duplicate publish deduplicated: true
+[receiver] attempt 1: signature valid
+[relaypost] retry 2/5 for evt_c0368d7c-… -> http://127.0.0.1:41603/hook in 102ms (HTTP 500)
+[receiver] attempt 2: signature valid
+[relaypost] retry 3/5 for evt_c0368d7c-… -> http://127.0.0.1:41603/hook in 51ms (HTTP 500)
+[receiver] attempt 3: signature valid
+[receiver] accepted: {"id":"evt_c0368d7c-…","type":"order.created","createdAt":"2026-12-14T07:50:47.524Z","data":{"orderId":1001,"total":59.99}}
+[relaypost] delivered evt_c0368d7c-… -> http://127.0.0.1:41603/hook (200, 4ms)
+[demo] delivery succeeded after 3 attempts: #1 HTTP 500 (8ms), #2 HTTP 500 (3ms), #3 HTTP 200 (4ms)
+```
+
+What to notice: the duplicate publish is deduplicated, every attempt is
+signature-verified by the receiver, retries back off instead of hammering,
+and the final attempt log shows exactly what happened.
 
 ## Quickstart
 

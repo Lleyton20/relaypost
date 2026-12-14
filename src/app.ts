@@ -1,5 +1,7 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import type { Config } from "./config.js";
+import { silentLogger, type Logger } from "./logger.js";
+import { toPrometheus } from "./metrics.js";
 import type { DeliveryStatus, Store } from "./store.js";
 
 interface CreateEndpointBody {
@@ -21,7 +23,7 @@ function isValidHttpUrl(value: string): boolean {
   }
 }
 
-export function buildApp(store: Store, config: Config): FastifyInstance {
+export function buildApp(store: Store, config: Config, log: Logger = silentLogger): FastifyInstance {
   const app = Fastify({ logger: false });
 
   // Everything except /health requires the API key. A single shared key is
@@ -35,6 +37,46 @@ export function buildApp(store: Store, config: Config): FastifyInstance {
   });
 
   app.get("/health", async () => ({ status: "ok" }));
+
+  // One structured line per request: route template (never the raw URL,
+  // so no query strings or IDs leak into logs), status, and duration.
+  app.addHook("onResponse", async (request, reply) => {
+    log("info", "http_request", {
+      method: request.method,
+      route: request.routeOptions.url ?? "unmatched",
+      statusCode: reply.statusCode,
+      durationMs: Math.round(reply.elapsedTime * 10) / 10,
+    });
+  });
+
+  // Operator metrics. Behind the API key like everything else except
+  // /health: it exposes endpoint URLs and delivery health.
+  //   GET /metrics                          -> JSON snapshot
+  //   GET /metrics?windowMinutes=60         -> attempts/latency, last hour
+  //   GET /metrics?format=prometheus        -> Prometheus text exposition
+  app.get<{ Querystring: { windowMinutes?: string; format?: string } }>(
+    "/metrics",
+    async (request, reply) => {
+      const { windowMinutes, format } = request.query;
+      let window: number | null = null;
+      if (windowMinutes !== undefined) {
+        window = Number(windowMinutes);
+        if (!Number.isInteger(window) || window <= 0 || window > 10_080) {
+          return reply
+            .code(400)
+            .send({ error: "windowMinutes must be an integer between 1 and 10080" });
+        }
+      }
+      if (format !== undefined && format !== "json" && format !== "prometheus") {
+        return reply.code(400).send({ error: "format must be json or prometheus" });
+      }
+      const snapshot = store.metrics(Date.now(), window);
+      if (format === "prometheus") {
+        return reply.type("text/plain; version=0.0.4").send(toPrometheus(snapshot));
+      }
+      return snapshot;
+    },
+  );
 
   // --- endpoints -----------------------------------------------------------
   app.post<{ Body: CreateEndpointBody }>("/endpoints", async (request, reply) => {

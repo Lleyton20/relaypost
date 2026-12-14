@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Db } from "./db.js";
+import { summarizeLatencies, type EndpointMetrics, type MetricsSnapshot } from "./metrics.js";
 import { generateSecret } from "./signing.js";
 
 export interface Endpoint {
@@ -282,6 +283,100 @@ export class Store {
         "UPDATE deliveries SET status = ?, attempts = ?, next_attempt_at = ?, updated_at = ? WHERE id = ?",
       )
       .run(patch.status, patch.attempts, patch.nextAttemptAt, Date.now(), id);
+  }
+
+  /**
+   * Operator metrics snapshot. Delivery/endpoint/event counts are
+   * all-time; attempt counts, rates, and latency honor the optional
+   * window (minutes) so a dashboard can show "last hour" health.
+   * Rates are null (not 0) when there is nothing to divide by yet.
+   */
+  metrics(now: number, windowMinutes: number | null = null): MetricsSnapshot {
+    const count = (sql: string, ...args: unknown[]): number => {
+      const row = this.db.prepare(sql).get(...(args as never[])) as Row;
+      return Number(row.n);
+    };
+    const since = windowMinutes === null ? 0 : now - windowMinutes * 60_000;
+
+    const deliveries = {
+      pending: count("SELECT COUNT(*) AS n FROM deliveries WHERE status = 'pending'"),
+      succeeded: count("SELECT COUNT(*) AS n FROM deliveries WHERE status = 'succeeded'"),
+      dead: count("SELECT COUNT(*) AS n FROM deliveries WHERE status = 'dead'"),
+      dueNow: count(
+        "SELECT COUNT(*) AS n FROM deliveries WHERE status = 'pending' AND next_attempt_at <= ?",
+        now,
+      ),
+    };
+    const finished = deliveries.succeeded + deliveries.dead;
+
+    const attemptRows = this.db
+      .prepare(
+        "SELECT status_code, latency_ms FROM delivery_attempts WHERE attempted_at >= ?",
+      )
+      .all(since) as Row[];
+    const byStatusClass = { "2xx": 0, "4xx": 0, "5xx": 0, networkError: 0, other: 0 };
+    const latencies: number[] = [];
+    for (const row of attemptRows) {
+      latencies.push(Number(row.latency_ms));
+      if (row.status_code === null) byStatusClass.networkError += 1;
+      else if (Number(row.status_code) >= 200 && Number(row.status_code) < 300) byStatusClass["2xx"] += 1;
+      else if (Number(row.status_code) >= 400 && Number(row.status_code) < 500) byStatusClass["4xx"] += 1;
+      else if (Number(row.status_code) >= 500) byStatusClass["5xx"] += 1;
+      else byStatusClass.other += 1;
+    }
+    const attemptsTotal = attemptRows.length;
+
+    const perEndpoint: EndpointMetrics[] = this.listEndpoints().map((ep) => {
+      const byStatus = (status: DeliveryStatus) =>
+        count(
+          "SELECT COUNT(*) AS n FROM deliveries WHERE endpoint_id = ? AND status = ?",
+          ep.id,
+          status,
+        );
+      const epAttempts = this.db
+        .prepare(
+          `SELECT a.status_code AS status_code, a.attempted_at AS attempted_at
+           FROM delivery_attempts a JOIN deliveries d ON d.id = a.delivery_id
+           WHERE d.endpoint_id = ? AND a.attempted_at >= ?`,
+        )
+        .all(ep.id, since) as Row[];
+      const epSucceeded = epAttempts.filter(
+        (r) => r.status_code !== null && Number(r.status_code) >= 200 && Number(r.status_code) < 300,
+      ).length;
+      return {
+        endpointId: ep.id,
+        url: ep.url,
+        deliveries: {
+          pending: byStatus("pending"),
+          succeeded: byStatus("succeeded"),
+          dead: byStatus("dead"),
+        },
+        attempts: epAttempts.length,
+        attemptSuccessRate: epAttempts.length === 0 ? null : epSucceeded / epAttempts.length,
+        lastAttemptAt:
+          epAttempts.length === 0
+            ? null
+            : Math.max(...epAttempts.map((r) => Number(r.attempted_at))),
+      };
+    });
+
+    return {
+      generatedAt: now,
+      windowMinutes,
+      endpoints: count("SELECT COUNT(*) AS n FROM endpoints"),
+      events: count("SELECT COUNT(*) AS n FROM events"),
+      deliveries,
+      deliverySuccessRate: finished === 0 ? null : deliveries.succeeded / finished,
+      attempts: {
+        total: attemptsTotal,
+        succeeded: byStatusClass["2xx"],
+        failed: attemptsTotal - byStatusClass["2xx"],
+        successRate: attemptsTotal === 0 ? null : byStatusClass["2xx"] / attemptsTotal,
+        byStatusClass,
+      },
+      latency: summarizeLatencies(latencies),
+      perEndpoint,
+    };
   }
 
   /** Reset a dead delivery so the worker picks it up again immediately. */

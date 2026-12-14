@@ -8,6 +8,7 @@ import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { openDb } from "../src/db.js";
 import { Deliverer } from "../src/deliverer.js";
+import { createLogger } from "../src/logger.js";
 import { Store } from "../src/store.js";
 import { verifySignature } from "../src/signing.js";
 
@@ -22,9 +23,7 @@ const config = loadConfig({
 });
 const store = new Store(openDb(":memory:"));
 const app = buildApp(store, config);
-const deliverer = new Deliverer(store, config, {
-  log: (m) => console.log(`[relaypost] ${m}`),
-});
+const deliverer = new Deliverer(store, config, { log: createLogger() });
 
 // Flaky receiver: fails the first two deliveries, then accepts.
 let endpointSecret = "";
@@ -108,6 +107,18 @@ for (let i = 0; i < 100; i++) {
   }
   await new Promise((resolve) => setTimeout(resolve, 100));
 }
+
+// The operator view: one call for success rates and latency.
+const metrics = (await (await fetch(`${base}/metrics`, { headers })).json()) as {
+  deliverySuccessRate: number | null;
+  attempts: { total: number; successRate: number | null };
+  latency: { p50Ms: number | null; p95Ms: number | null };
+};
+console.log(
+  `[demo] metrics: deliverySuccessRate=${metrics.deliverySuccessRate} ` +
+    `attempts=${metrics.attempts.total} attemptSuccessRate=${metrics.attempts.successRate?.toFixed(2)} ` +
+    `latency p50=${metrics.latency.p50Ms}ms p95=${metrics.latency.p95Ms}ms`,
+);
 
 deliverer.stop();
 await app.close();

@@ -125,13 +125,28 @@ order matters. Guaranteeing order per endpoint would mean serializing
 deliveries per endpoint and blocking on failures — a real tradeoff, not a
 free feature.
 
+**"How do you know it's healthy in production?"**
+Two surfaces. Structured JSON logs: one object per line for every request,
+retry, success, and dead-letter, with IDs/status/latency as fields — so you
+query by `event` or `deliveryId` instead of grepping prose, and no payloads
+or secrets ever enter the logs. And `GET /metrics`: delivery success rate
+(succeeded ÷ finished — pending deliveries aren't counted as failures, and
+the rate is `null`, not 0, until something finishes), attempt breakdown by
+2xx/4xx/5xx/network-error, latency p50/p95/p99, queue depth, dead-letter
+count, and per-endpoint health so you can see *which* receiver is failing.
+It also speaks Prometheus (`?format=prometheus`), omitting null gauges
+rather than publishing a fake 0 that would page someone. Metrics are
+computed from the attempt log in SQLite — the same table that records
+retries — so they can't drift from reality.
+
 **"What did you test, and how?"**
-22 tests: unit tests for signing (tamper, wrong secret, replay window) and
+30 tests: unit tests for signing (tamper, wrong secret, replay window) and
 backoff (ceiling, cap, jitter spread); API tests via Fastify injection
 (auth, validation, fan-out, idempotency, replay conflicts); and delivery
 tests against a real local HTTP server that fails on cue — retry-then-
 succeed, dead-letter after budget, replay reviving with history preserved,
-connection-refused recorded as an attempt. No mocking of the HTTP layer in
+connection-refused recorded as an attempt; metrics percentiles/rates/
+windows/Prometheus and JSON log shape. No mocking of the HTTP layer in
 delivery tests, because that's the part most likely to lie to you.
 
 **"What's the weakest part?"**
@@ -141,7 +156,7 @@ where your system breaks is part of engineering it.
 
 ## Numbers you can honestly cite
 
-- 22 automated tests, all passing; CI runs typecheck + tests on push.
+- 30 automated tests, all passing; CI runs typecheck + tests on push.
 - Demo: flaky receiver fails twice, third attempt succeeds; duplicate
   publish with the same idempotency key is deduplicated.
 - Default retry budget: 5 attempts, backoff base 1s, cap 60s, full jitter.

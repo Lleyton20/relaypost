@@ -1,4 +1,5 @@
 import type { Config } from "./config.js";
+import { silentLogger, type Logger } from "./logger.js";
 import { backoffDelayMs } from "./backoff.js";
 import { signPayload } from "./signing.js";
 import type { Delivery, Store } from "./store.js";
@@ -9,7 +10,7 @@ export interface DelivererOptions {
   fetchFn?: FetchFn;
   random?: () => number;
   now?: () => number;
-  log?: (message: string) => void;
+  log?: Logger;
 }
 
 /**
@@ -28,7 +29,7 @@ export class Deliverer {
   private readonly fetchFn: FetchFn;
   private readonly random: () => number;
   private readonly now: () => number;
-  private readonly log: (message: string) => void;
+  private readonly log: Logger;
 
   constructor(
     private readonly store: Store,
@@ -38,13 +39,15 @@ export class Deliverer {
     this.fetchFn = options.fetchFn ?? fetch;
     this.random = options.random ?? Math.random;
     this.now = options.now ?? Date.now;
-    this.log = options.log ?? (() => {});
+    this.log = options.log ?? silentLogger;
   }
 
   start(): void {
     if (this.timer) return;
     const tick = async () => {
-      await this.processDue().catch((err) => this.log(`worker error: ${String(err)}`));
+      await this.processDue().catch((err) =>
+        this.log("error", "worker_error", { error: String(err) }),
+      );
       this.timer = setTimeout(tick, this.config.pollIntervalMs);
     };
     this.timer = setTimeout(tick, 0);
@@ -136,17 +139,28 @@ export class Deliverer {
         attempts: attemptsMade,
         nextAttemptAt: delivery.nextAttemptAt,
       });
-      this.log(`delivered ${event.id} -> ${endpoint.url} (${statusCode}, ${latencyMs}ms)`);
+      this.log("info", "delivery_succeeded", {
+        eventId: event.id,
+        deliveryId: delivery.id,
+        endpointId: endpoint.id,
+        attempt: attemptNumber,
+        statusCode,
+        latencyMs,
+      });
     } else if (attemptsMade >= this.config.maxAttempts) {
       this.store.updateDelivery(delivery.id, {
         status: "dead",
         attempts: attemptsMade,
         nextAttemptAt: delivery.nextAttemptAt,
       });
-      this.log(
-        `dead-lettered ${event.id} -> ${endpoint.url} after ${attemptsMade} attempts ` +
-          `(${error ?? `HTTP ${statusCode}`})`,
-      );
+      this.log("warn", "delivery_dead_lettered", {
+        eventId: event.id,
+        deliveryId: delivery.id,
+        endpointId: endpoint.id,
+        attempts: attemptsMade,
+        statusCode,
+        error,
+      });
     } else {
       const delay = backoffDelayMs(
         attemptsMade,
@@ -159,10 +173,16 @@ export class Deliverer {
         attempts: attemptsMade,
         nextAttemptAt: this.now() + delay,
       });
-      this.log(
-        `retry ${attemptsMade + 1}/${this.config.maxAttempts} for ${event.id} -> ${endpoint.url} ` +
-          `in ${delay}ms (${error ?? `HTTP ${statusCode}`})`,
-      );
+      this.log("info", "delivery_retry_scheduled", {
+        eventId: event.id,
+        deliveryId: delivery.id,
+        endpointId: endpoint.id,
+        nextAttempt: attemptsMade + 1,
+        maxAttempts: this.config.maxAttempts,
+        delayMs: delay,
+        statusCode,
+        error,
+      });
     }
   }
 }

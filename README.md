@@ -19,6 +19,9 @@ are no native dependencies). Requires Node 22+.
 - **Full attempt log** — status code, latency, and error for every try,
   queryable via API
 - **At-least-once, honestly** — event IDs for receiver-side deduplication
+- **Observable** — structured JSON logs (one object per line) and a
+  `/metrics` endpoint: delivery/attempt success rates, latency
+  percentiles, dead-letter count, per-endpoint health, Prometheus format
 
 ## Why this exists
 
@@ -40,22 +43,24 @@ npm run demo
 ```
 
 ```text
-[demo] registered endpoint ep_b38cd5a4-…
-[demo] published event evt_c0368d7c-…
+[demo] registered endpoint ep_724d8043-…
+[demo] published event evt_a9fa8c75-…
 [demo] duplicate publish deduplicated: true
 [receiver] attempt 1: signature valid
-[relaypost] retry 2/5 for evt_c0368d7c-… -> http://127.0.0.1:41603/hook in 102ms (HTTP 500)
+{"ts":"2026-12-14T13:53:34.783Z","level":"info","service":"relaypost","event":"delivery_retry_scheduled","eventId":"evt_a9fa8c75-…","nextAttempt":2,"maxAttempts":5,"delayMs":118,"statusCode":500,"error":null}
 [receiver] attempt 2: signature valid
-[relaypost] retry 3/5 for evt_c0368d7c-… -> http://127.0.0.1:41603/hook in 51ms (HTTP 500)
+{"ts":"…","event":"delivery_retry_scheduled","nextAttempt":3,"delayMs":185,"statusCode":500}
 [receiver] attempt 3: signature valid
-[receiver] accepted: {"id":"evt_c0368d7c-…","type":"order.created","createdAt":"2026-12-14T07:50:47.524Z","data":{"orderId":1001,"total":59.99}}
-[relaypost] delivered evt_c0368d7c-… -> http://127.0.0.1:41603/hook (200, 4ms)
-[demo] delivery succeeded after 3 attempts: #1 HTTP 500 (8ms), #2 HTTP 500 (3ms), #3 HTTP 200 (4ms)
+[receiver] accepted: {"id":"evt_a9fa8c75-…","type":"order.created","data":{"orderId":1001,"total":59.99}}
+{"ts":"…","event":"delivery_succeeded","attempt":3,"statusCode":200,"latencyMs":4}
+[demo] delivery succeeded after 3 attempts: #1 HTTP 500 (6ms), #2 HTTP 500 (3ms), #3 HTTP 200 (4ms)
+[demo] metrics: deliverySuccessRate=1 attempts=3 attemptSuccessRate=0.33 latency p50=4ms p95=6ms
 ```
 
 What to notice: the duplicate publish is deduplicated, every attempt is
 signature-verified by the receiver, retries back off instead of hammering,
-and the final attempt log shows exactly what happened.
+the final attempt log shows exactly what happened, every worker event is
+one structured JSON log line, and `/metrics` summarizes the run.
 
 ## Quickstart
 
@@ -63,7 +68,7 @@ and the final attempt log shows exactly what happened.
 npm install
 npm run demo     # self-contained: boots RelayPost + a flaky receiver,
                  # publishes an event, retries until it lands
-npm test         # 22 tests
+npm test         # 30 tests
 ```
 
 Run the service itself:
@@ -144,6 +149,27 @@ All endpoints except `GET /health` require header `x-api-key: <key>`.
 | GET | `/deliveries?status=pending\|succeeded\|dead` | List deliveries, optionally filtered |
 | GET | `/deliveries/:id` | Delivery plus full attempt log |
 | POST | `/deliveries/:id/replay` | Replay a dead delivery → 202 (409 if not dead) |
+| GET | `/metrics` | Operator snapshot: success rates, latency p50/p95/p99, dead count, per-endpoint health. `?windowMinutes=60` windows attempts/latency; `?format=prometheus` returns Prometheus text |
+
+## Observability
+
+Two surfaces, both designed so an operator can answer "is delivery
+healthy, and if not, which receiver is the problem?" without reading code:
+
+- **Structured logs** — one JSON object per line (`ts`, `level`, `event`,
+  plus IDs/status/latency fields) for every HTTP request, retry,
+  success, and dead-letter. No payloads, secrets, or raw URLs in logs;
+  route templates only. Pipe stdout to any log aggregator and query by
+  `event` or `deliveryId`.
+- **`GET /metrics`** — delivery success rate (succeeded ÷ finished;
+  pending excluded, `null` until something finishes — never a fake 0),
+  attempt success rate with a 2xx/4xx/5xx/network-error breakdown,
+  latency mean/p50/p95/p99/max, queue depth (pending + due-now),
+  dead-letter count, and a per-endpoint breakdown. Attempts/latency can
+  be windowed (`?windowMinutes=60`); `?format=prometheus` emits the same
+  snapshot as Prometheus gauges (null rates are omitted, not zeroed, so
+  alerts don't fire on "no data yet"). Behind the API key — it exposes
+  endpoint URLs and health.
 
 ## Configuration
 
@@ -189,10 +215,12 @@ npm test           # node:test via tsx
 npm run typecheck
 ```
 
-22 tests cover signature round-trip/tampering/replay-window, backoff
+30 tests cover signature round-trip/tampering/replay-window, backoff
 ceilings/cap/jitter spread, API auth, endpoint validation, subscription
 fan-out, idempotent publish, retry-then-succeed, dead-letter + replay with
-history preserved, network-error attempts, and the attempt-log API.
+history preserved, network-error attempts, the attempt-log API, and
+observability (percentiles, null-not-zero rates, status-class breakdown,
+per-endpoint health, window filtering, Prometheus rendering, JSON logs).
 Delivery tests run against a real local HTTP receiver, not mocks.
 
 ## Project layout
@@ -205,6 +233,8 @@ src/
   signing.ts    HMAC-SHA256 signing + verification
   backoff.ts    exponential backoff with full jitter
   deliverer.ts  polling delivery worker
+  logger.ts     structured JSON logging
+  metrics.ts    percentiles + Prometheus exposition
   app.ts        Fastify HTTP API
   index.ts      entrypoint
 examples/

@@ -152,17 +152,35 @@ rather than publishing a fake 0 that would page someone. Metrics are
 computed from the attempt log in SQLite — the same table that records
 retries — so they can't drift from reality.
 
+**"How is it packaged / how would I run it in production?"**
+A two-stage Dockerfile on the pinned `node:22-alpine` base: the first
+stage installs the production dependency tree, the runtime stage copies
+only dependencies, sources, and examples, and runs as the unprivileged
+`node` user — never root. SQLite lives on a `/data` volume so deliveries
+survive container restarts, and a Docker HEALTHCHECK polls `/health` —
+deliberately the one unauthenticated route, so the check itself needs no
+secret. No API key is baked into the image; it arrives via environment
+at run time. `docker compose up --build` starts RelayPost plus the demo
+receiver for a local end-to-end run. One honest scoping note: the
+Compose stack enables the SSRF private-endpoint opt-out because the
+receiver sits on the private container network — that flag is a
+demo-stack setting, never a production one, and the Dockerfile itself
+never sets it. The packaging files are covered by automated tests
+(pinned base, non-root user, healthcheck, no baked-in secrets, volume,
+Compose wiring) so a careless edit fails CI like a code regression.
+
 **"What did you test, and how?"**
-38 tests: unit tests for signing (tamper, wrong secret, replay window) and
+48 tests: unit tests for signing (tamper, wrong secret, replay window) and
 backoff (ceiling, cap, jitter spread); API tests via Fastify injection
 (auth, validation, fan-out, idempotency, replay conflicts); delivery
 tests against a real local HTTP server that fails on cue — retry-then-
 succeed, dead-letter after budget, replay reviving with history preserved,
 connection-refused recorded as an attempt; metrics percentiles/rates/
-windows/Prometheus and JSON log shape; and SSRF tests with a stubbed
+windows/Prometheus and JSON log shape; SSRF tests with a stubbed
 resolver — IP range classification, registration blocking, a rebinding
 hostname blocked at delivery time with zero requests sent, and redirects
-recorded but never followed. No mocking of the HTTP layer in delivery
+recorded but never followed; and packaging tests over the Dockerfile,
+Compose file, and .dockerignore. No mocking of the HTTP layer in delivery
 tests, because that's the part most likely to lie to you.
 
 **"What's the weakest part?"**
@@ -173,7 +191,7 @@ system breaks is part of engineering it.
 
 ## Numbers you can honestly cite
 
-- 38 automated tests, all passing; CI runs typecheck + tests on push.
+- 48 automated tests, all passing; CI runs typecheck + tests on push.
 - Demo: flaky receiver fails twice, third attempt succeeds; duplicate
   publish with the same idempotency key is deduplicated.
 - Default retry budget: 5 attempts, backoff base 1s, cap 60s, full jitter.

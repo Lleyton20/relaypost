@@ -1,0 +1,47 @@
+# RelayPost + demo receiver, one command:
+#
+#   docker compose up --build
+#
+# Then register an endpoint pointing at the receiver and publish an
+# event (see README "Run it with Docker"). Stop with Ctrl-C and remove
+# everything, including the database volume, with:
+#
+#   docker compose down -v
+#
+# This file is a local demo stack, not a production deployment: the API
+# key below is a throwaway default you can override in the shell
+# (RELAYPOST_API_KEY=... docker compose up), and the SSRF private-
+# endpoint opt-out is enabled ONLY so RelayPost can deliver to the
+# receiver on this private container network — the same explicit
+# opt-out the in-process demo uses. Never enable it in production.
+
+services:
+  relaypost:
+    build: .
+    ports:
+      - "3000:3000"
+    environment:
+      RELAYPOST_API_KEY: ${RELAYPOST_API_KEY:-dev-only-key}
+      RELAYPOST_DB: /data/relaypost.db
+      RELAYPOST_ALLOW_PRIVATE_ENDPOINTS: "1"
+    volumes:
+      - relaypost-data:/data
+    depends_on:
+      - receiver
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+  receiver:
+    build: .
+    command: ["npx", "tsx", "examples/receiver.ts"]
+    ports:
+      - "4000:4000"
+    environment:
+      RECEIVER_PORT: "4000"
+
+volumes:
+  relaypost-data:

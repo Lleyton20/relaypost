@@ -27,6 +27,9 @@ are no native dependencies). Requires Node 22+.
   targets (including cloud metadata), local names, and URL credentials
   are rejected, DNS answers must be entirely public, and redirects are
   never followed
+- **Docker-ready** — a pinned Node 22 image (non-root user, `/health`
+  healthcheck, SQLite on a named volume) plus a Compose stack that runs
+  RelayPost and the demo receiver with one command
 
 ## Why this exists
 
@@ -73,8 +76,43 @@ one structured JSON log line, and `/metrics` summarizes the run.
 npm install
 npm run demo     # self-contained: boots RelayPost + a flaky receiver,
                  # publishes an event, retries until it lands
-npm test         # 38 tests
+npm test         # 48 tests
 ```
+
+## Run it with Docker
+
+No Node install needed — one command builds the image and starts
+RelayPost plus the demo receiver:
+
+```bash
+docker compose up --build
+# RelayPost API on http://localhost:3000, receiver on http://localhost:4000
+```
+
+Register the receiver as an endpoint and publish an event:
+
+```bash
+curl -X POST localhost:3000/endpoints \
+  -H 'x-api-key: dev-only-key' -H 'content-type: application/json' \
+  -d '{"url":"http://receiver:4000/hook","eventTypes":["order.created"]}'
+
+curl -X POST localhost:3000/events \
+  -H 'x-api-key: dev-only-key' -H 'content-type: application/json' \
+  -d '{"type":"order.created","payload":{"orderId":1001,"total":59.99}}'
+```
+
+Deliveries persist in the `relaypost-data` volume, so they survive
+`docker compose down` / `up` cycles (`down -v` wipes them). The stack
+uses a throwaway default API key — override it with
+`RELAYPOST_API_KEY=<your-key> docker compose up`. Two honest notes:
+the Compose file enables the SSRF private-endpoint opt-out **only**
+so RelayPost can reach the receiver on the private container network
+(the same explicit opt-out the local demo uses — never enable it in
+production), and the image runs the TypeScript sources via `tsx`,
+matching `npm start`; there is no separate compile step to drift.
+The Dockerfile's safety properties (pinned base image, non-root user,
+healthcheck, no baked-in secrets) are covered by automated packaging
+tests in `test/docker.test.ts`.
 
 Run the service itself:
 
@@ -258,16 +296,18 @@ npm test           # node:test via tsx
 npm run typecheck
 ```
 
-38 tests cover signature round-trip/tampering/replay-window, backoff
+48 tests cover signature round-trip/tampering/replay-window, backoff
 ceilings/cap/jitter spread, API auth, endpoint validation, subscription
 fan-out, idempotent publish, retry-then-succeed, dead-letter + replay with
 history preserved, network-error attempts, the attempt-log API,
 observability (percentiles, null-not-zero rates, status-class breakdown,
 per-endpoint health, window filtering, Prometheus rendering, JSON logs),
-and SSRF (IPv4/IPv6 range classification incl. IPv4-mapped addresses,
+SSRF (IPv4/IPv6 range classification incl. IPv4-mapped addresses,
 registration blocking, DNS-rebinding blocked at delivery time, redirects
-never followed). Delivery tests run against a real local HTTP receiver,
-not mocks.
+never followed), and Docker packaging (pinned base image, non-root user,
+`/health` healthcheck, no baked-in secrets, persistent volume, Compose
+services and env wiring). Delivery tests run against a real local HTTP
+receiver, not mocks.
 
 ## Project layout
 
@@ -288,6 +328,8 @@ examples/
   demo.ts       end-to-end demo (flaky receiver, retries, dedupe)
   receiver.ts   standalone signature-verifying receiver
 test/           node:test suites
+Dockerfile        pinned Node 22 image: non-root, /health healthcheck
+docker-compose.yml  RelayPost + demo receiver, one-command local stack
 ```
 
 ## License

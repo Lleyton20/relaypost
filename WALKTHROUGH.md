@@ -20,12 +20,15 @@ Think of RelayPost as a post office with a very stubborn mail carrier:
   per subscribed address — the letter and all its deliveries are written to
   the database in a single transaction, so we never store a letter and
   forget to send it.
-- **The worker** is the carrier. Every 250ms it asks the database "what's
-  due?" and tries to deliver. Success (HTTP 2xx): done. Failure: write down
-  what happened (status code, how long it took, the error), and schedule
-  the next try further in the future. After 5 tries, the letter goes to
-  the **dead-letter** pile, where an operator can **replay** it once the
-  receiver is fixed.
+- **The workers** are the carriers — separate processes from the API,
+  and you can run as many as you want. A worker *claims* a due letter
+  first (a time-limited lease stamped on the row, see below), then tries
+  to deliver it. Success (HTTP 2xx): done. Failure: write down what
+  happened (status code, how long it took, the error), and schedule the
+  next try further in the future. After 5 tries, the letter goes to the
+  **dead-letter** pile, where an operator can **replay** it once the
+  receiver is fixed. The API itself only accepts letters and files them;
+  it never delivers.
 
 ## Why each design choice
 
@@ -46,13 +49,30 @@ without jitter all 1,000 retries hit at the same instant.
 
 **Why is the queue a database table instead of Redis/a broker?**
 Durability and simplicity at this scale. Deliveries are rows with a
-`next_attempt_at`; polling an indexed query is plenty fast for a single
-node, survives restarts for free, and the attempt log is just another
-table. The honest tradeoff: SQLite has one writer, so this doesn't scale
-horizontally. The migration path is Postgres with
-`SELECT ... FOR UPDATE SKIP LOCKED` (multiple workers safely claiming
-rows) — and the code isolates all SQL in `store.ts` so that's one file to
-change.
+`next_attempt_at`; polling an indexed query is plenty fast, survives
+restarts for free, and the attempt log is just another table. The honest
+tradeoff: SQLite serializes writers, so throughput is capped by one
+database file on one host. WAL mode plus a busy timeout still lets a
+handful of API and worker processes share that file safely — that's the
+scale this design targets. The migration path beyond it is Postgres,
+where the same claim protocol maps onto
+`SELECT ... FOR UPDATE SKIP LOCKED` — and the code isolates all SQL in
+`store.ts` so that's one file to change.
+
+**How do several workers share the queue without stepping on each other?**
+A worker doesn't just read a due row — it *claims* it. The claim is one
+conditional `UPDATE` that sets `claimed_by` and `lease_expires_at` only
+where the row is still pending and unclaimed (or its lease expired).
+SQLite runs a single statement atomically, so when two workers race for
+the same row, exactly one update matches; the other's changes zero rows
+and it moves on. The lease is the second half: it's time-limited
+(default 30s), the worker heartbeats to renew it while delivering, and
+if the worker dies, the lease lapses and the next worker reclaims the
+job. That's the standard lease pattern from systems like SQS visibility
+timeouts, implemented with one column pair instead of a broker. The
+API process can also embed a worker (`RELAYPOST_INPROCESS_WORKER=1`,
+used by the demo), but the default topology keeps the tiers separate:
+API enqueues, workers deliver.
 
 **Why polling instead of setTimeout per delivery?**
 Timers live in memory; a crash loses them and you'd have to rebuild the
@@ -91,12 +111,32 @@ and will be retried — a duplicate the receiver dedupes by event ID. Nothing
 is lost, because state lives in SQLite, not memory.
 
 **"How would you scale this to millions of events/day?"**
-Three steps: (1) Postgres instead of SQLite, workers claim rows with
-`SKIP LOCKED` so many workers run in parallel; (2) partition deliveries by
-endpoint so one slow receiver can't block others (today the worker is
-sequential — a 5s timeout delays everything behind it; that's the first
-real bottleneck); (3) eventually a broker (Kafka/SQS) if ordering or
-throughput demands it, keeping the attempt log in a database.
+The worker tier already scales out on one host — start more `npm run
+worker` processes and they split the queue by claiming leases. Past one
+host: (1) Postgres instead of SQLite, where the same claim becomes
+`SELECT ... FOR UPDATE SKIP LOCKED`; (2) concurrent attempts inside each
+worker with a per-endpoint limit, so one slow receiver can't block the
+jobs behind it (today each worker is sequential — a 5s timeout delays
+its next claim; that's the first real bottleneck); (3) eventually a
+broker (Kafka/SQS) if ordering or throughput demands it, keeping the
+attempt log in a database.
+
+**"Two workers see the same due delivery. Who delivers it?"**
+Whoever's claim lands first. Claiming is a single conditional UPDATE —
+it only matches a row that's pending and unclaimed (or whose lease
+expired) — and SQLite executes it atomically, so the loser's update
+affects zero rows and it takes the next job instead. A test runs two
+workers concurrently over four jobs and asserts every job was attempted
+exactly once.
+
+**"What if a worker crashes while holding a job?"**
+The job isn't lost and isn't stuck. The claim is a lease, not a lock:
+it expires (30s by default), and then any worker can reclaim the job.
+The crashed worker might actually have delivered it just before dying —
+that's the at-least-once tradeoff, and receivers dedupe on
+`x-relaypost-event-id`. While a worker is alive and delivering, it
+heartbeats to renew the lease so a slow receiver doesn't cause a
+premature reclaim.
 
 **"A receiver is slow — 30 seconds per response. What breaks?"**
 Deliveries time out at 5s (configurable) and retry, so a slow-but-working
@@ -191,7 +231,10 @@ system breaks is part of engineering it.
 
 ## Numbers you can honestly cite
 
-- 48 automated tests, all passing; CI runs typecheck + tests on push.
+- 53 automated tests, all passing; CI runs typecheck + tests on push.
+  Five of them cover the distributed worker: no double-claim, expired
+  leases reclaimable, heartbeat renewal, concurrent workers splitting
+  jobs with no overlap, and dead-letter + replay under a claiming worker.
 - Demo: flaky receiver fails twice, third attempt succeeds; duplicate
   publish with the same idempotency key is deduplicated.
 - Default retry budget: 5 attempts, backoff base 1s, cap 60s, full jitter.

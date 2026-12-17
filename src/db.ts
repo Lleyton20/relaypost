@@ -9,6 +9,10 @@ export type Db = DatabaseSync;
 export function openDb(path: string): Db {
   const db = new DatabaseSync(path);
   db.exec("PRAGMA journal_mode = WAL;");
+  // Multiple processes (API + workers) share this file. WAL allows one
+  // writer alongside readers; busy_timeout makes a process that finds the
+  // write lock held wait briefly instead of failing with SQLITE_BUSY.
+  db.exec("PRAGMA busy_timeout = 5000;");
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec(`
     CREATE TABLE IF NOT EXISTS endpoints (
@@ -34,6 +38,8 @@ export function openDb(path: string): Db {
       status          TEXT NOT NULL CHECK (status IN ('pending','succeeded','dead')),
       attempts        INTEGER NOT NULL DEFAULT 0,
       next_attempt_at INTEGER NOT NULL,   -- epoch ms; the worker polls on this
+      claimed_by      TEXT,               -- worker id holding the lease; NULL = unclaimed
+      lease_expires_at INTEGER,           -- epoch ms; claim is stealable after this
       created_at      INTEGER NOT NULL,
       updated_at      INTEGER NOT NULL
     );
@@ -52,5 +58,18 @@ export function openDb(path: string): Db {
     CREATE INDEX IF NOT EXISTS idx_attempts_delivery
       ON delivery_attempts (delivery_id, attempt_number);
   `);
+  // Migration for databases created before worker leases existed:
+  // CREATE TABLE IF NOT EXISTS leaves an old table untouched, so add
+  // the lease columns explicitly when they are missing.
+  const columns = db
+    .prepare("PRAGMA table_info(deliveries)")
+    .all() as unknown as { name: string }[];
+  const names = new Set(columns.map((c) => c.name));
+  if (!names.has("claimed_by")) {
+    db.exec("ALTER TABLE deliveries ADD COLUMN claimed_by TEXT");
+  }
+  if (!names.has("lease_expires_at")) {
+    db.exec("ALTER TABLE deliveries ADD COLUMN lease_expires_at INTEGER");
+  }
   return db;
 }

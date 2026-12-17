@@ -19,6 +19,10 @@ are no native dependencies). Requires Node 22+.
 - **Full attempt log** — status code, latency, and error for every try,
   queryable via API
 - **At-least-once, honestly** — event IDs for receiver-side deduplication
+- **Distributed workers** — the API only enqueues; any number of worker
+  processes (`npm run worker`) claim deliveries with atomic, time-limited
+  leases from the shared store, so the delivery tier scales out and a
+  crashed worker's jobs are reclaimed automatically
 - **Observable** — structured JSON logs (one object per line) and a
   `/metrics` endpoint: delivery/attempt success rates, latency
   percentiles, dead-letter count, per-endpoint health, Prometheus format
@@ -76,7 +80,9 @@ one structured JSON log line, and `/metrics` summarizes the run.
 npm install
 npm run demo     # self-contained: boots RelayPost + a flaky receiver,
                  # publishes an event, retries until it lands
-npm test         # 48 tests
+npm test         # 53 tests
+npm start        # API only (enqueues) — plus, in a second terminal:
+npm run worker   # worker process that claims and delivers jobs
 ```
 
 ## Run it with Docker
@@ -142,7 +148,7 @@ curl -X POST localhost:3000/events \
 flowchart LR
     P[Publisher] -->|POST /events| API[RelayPost API]
     API -->|event + deliveries<br/>one transaction| DB[(SQLite)]
-    W[Delivery worker] -->|poll due deliveries| DB
+    W[Delivery workers] -->|claim due deliveries<br/>with a lease| DB
     W -->|signed POST| R[Receiver]
     R -->|2xx| W
     R -->|5xx / timeout| W
@@ -157,7 +163,8 @@ flowchart LR
    creates a pending *delivery* per subscribed endpoint. An optional
    `Idempotency-Key` header makes publisher retries safe: re-publishing the
    same key returns the original event and creates nothing new.
-3. **Deliver.** A worker polls for due deliveries and POSTs
+3. **Deliver.** A worker process claims a due delivery (see
+   [Distributed workers](#distributed-workers)) and POSTs
    `{ id, type, createdAt, data }` with headers:
    - `x-relaypost-signature: t=<unix>,v1=<hex HMAC-SHA256 of "t.body">`
    - `x-relaypost-event-id`, `x-relaypost-delivery-id`, `x-relaypost-attempt`
@@ -175,6 +182,40 @@ a request but before recording the result, the event is sent again.
 Receivers should deduplicate on `x-relaypost-event-id` and verify the
 signature (rejecting timestamps older than a few minutes) before trusting a
 payload. `examples/receiver.ts` shows both.
+
+## Distributed workers
+
+RelayPost is a multi-tier system: the **API tier** only enqueues, and a
+separate **worker tier** executes deliveries. Publishing an event writes
+pending deliveries to the shared SQLite store (WAL mode); worker processes
+claim and deliver them:
+
+```bash
+npm start            # API on :3000 — enqueues only
+npm run worker       # worker process 1 (same RELAYPOST_DB)
+npm run worker       # worker process 2 — as many as you need
+```
+
+Workers never coordinate with each other directly. A worker claims a job
+with a single conditional `UPDATE` that stamps `claimed_by` and
+`lease_expires_at` only if the row is still pending and unclaimed (or its
+previous lease expired) — SQLite executes the statement atomically, so two
+workers racing for the same job cannot both win. While delivering, the
+worker heartbeats to renew its lease. If a worker dies mid-delivery, its
+lease expires and another worker reclaims the job, which is what makes
+delivery at-least-once rather than exactly-once; the existing HMAC signing
+and per-attempt recording let receivers dedupe safely. Jobs that exhaust
+their attempt budget land in the dead-letter state and can be replayed
+from the API exactly as before.
+
+The shared store is the queue — no extra broker to run. SQLite in WAL
+mode with a busy timeout honestly supports this scale (a handful of API
+and worker processes on one host); the claim protocol is the part that
+would carry over unchanged if the store were swapped for Postgres.
+
+For single-process local runs (and the demo), set
+`RELAYPOST_INPROCESS_WORKER=1` to embed the worker in the API process
+instead of running workers separately.
 
 ## API reference
 
@@ -256,16 +297,25 @@ See [`.env.example`](.env.example). The knobs that matter:
 `RELAYPOST_API_KEY`, `RELAYPOST_DB`, `RELAYPOST_MAX_ATTEMPTS`,
 `RELAYPOST_BACKOFF_BASE_MS`, `RELAYPOST_BACKOFF_CAP_MS`,
 `RELAYPOST_DELIVERY_TIMEOUT_MS`, `RELAYPOST_POLL_INTERVAL_MS`,
-`RELAYPOST_ALLOW_PRIVATE_ENDPOINTS` (local dev only, see above).
+`RELAYPOST_ALLOW_PRIVATE_ENDPOINTS` (local dev only, see above),
+`RELAYPOST_INPROCESS_WORKER` (embed the worker in the API process;
+default off — run `npm run worker` processes instead),
+`RELAYPOST_WORKER_LEASE_MS` (claim lease length for workers),
+`RELAYPOST_WORKER_ID` (optional fixed worker identity).
 
 ## Design decisions & tradeoffs
 
-- **SQLite as the queue.** Deliveries are rows with a `next_attempt_at`; the
-  worker polls an indexed query. For a single-node service this is simpler
-  and more durable than an in-memory queue, and it makes the attempt log a
-  plain table. The tradeoff: one writer, so horizontal scaling would mean
-  moving to Postgres with `SELECT ... FOR UPDATE SKIP LOCKED` or a real
-  broker. The store layer isolates that change.
+- **SQLite as the queue.** Deliveries are rows with a `next_attempt_at`;
+  workers poll an indexed query. For a single host this is simpler and
+  more durable than an in-memory queue, and it makes the attempt log a
+  plain table. The tradeoff: one database file serializes writers, so
+  scaling past one host would mean moving to Postgres (the claim maps
+  onto `SELECT ... FOR UPDATE SKIP LOCKED`) or a real broker. The store
+  layer isolates that change.
+- **Lease-based claiming.** Workers claim deliveries with an atomic
+  conditional update and a time-limited lease, heartbeat-renewed while
+  delivering (see Distributed workers above). A crashed worker's jobs
+  free themselves when the lease lapses — no lock cleanup, no coordinator.
 - **Polling over timers.** A 250ms poll survives restarts for free — due
   deliveries are just rows whose time has come. Per-delivery `setTimeout`
   would lose state on crash and need rebuilding on boot.
@@ -282,7 +332,9 @@ See [`.env.example`](.env.example). The knobs that matter:
 
 ## Scope & limitations
 
-This is a focused, single-node implementation of the delivery core. It does
+This is a focused, single-host implementation of the delivery core (the
+API and worker tiers are separate processes; several workers can share
+the store). It does
 not include: multi-tenancy, endpoint health dashboards or alerting, payload
 schema validation, or ordering guarantees across events. SSRF protection
 is included (see above) with one named residual risk: validated-address
@@ -296,7 +348,7 @@ npm test           # node:test via tsx
 npm run typecheck
 ```
 
-48 tests cover signature round-trip/tampering/replay-window, backoff
+53 tests cover signature round-trip/tampering/replay-window, backoff
 ceilings/cap/jitter spread, API auth, endpoint validation, subscription
 fan-out, idempotent publish, retry-then-succeed, dead-letter + replay with
 history preserved, network-error attempts, the attempt-log API,
@@ -306,7 +358,10 @@ SSRF (IPv4/IPv6 range classification incl. IPv4-mapped addresses,
 registration blocking, DNS-rebinding blocked at delivery time, redirects
 never followed), and Docker packaging (pinned base image, non-root user,
 `/health` healthcheck, no baked-in secrets, persistent volume, Compose
-services and env wiring). Delivery tests run against a real local HTTP
+services and env wiring), and distributed workers (two workers cannot
+claim the same job, an expired lease is reclaimable, heartbeats renew a
+lease, concurrent workers split jobs with no overlap, and a claimed job
+dead-letters and replays). Delivery tests run against a real local HTTP
 receiver, not mocks.
 
 ## Project layout
@@ -318,12 +373,13 @@ src/
   store.ts      persistence: endpoints, events, deliveries, attempts
   signing.ts    HMAC-SHA256 signing + verification
   backoff.ts    exponential backoff with full jitter
-  deliverer.ts  polling delivery worker
+  deliverer.ts  delivery worker (in-process scan + distributed claim modes)
   logger.ts     structured JSON logging
   metrics.ts    percentiles + Prometheus exposition
   ssrf.ts       endpoint-URL SSRF guard (registration + delivery re-check)
   app.ts        Fastify HTTP API
-  index.ts      entrypoint
+  index.ts      API entrypoint (enqueues; worker embedded only if configured)
+  worker.ts     standalone worker entrypoint (npm run worker)
 examples/
   demo.ts       end-to-end demo (flaky receiver, retries, dedupe)
   receiver.ts   standalone signature-verifying receiver

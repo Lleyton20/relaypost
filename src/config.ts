@@ -10,6 +10,18 @@ export interface Config {
   /** Local-dev opt-out: allow endpoint URLs on private/loopback hosts.
    *  Off by default — production must leave it off (SSRF protection). */
   allowPrivateEndpoints: boolean;
+  /**
+   * Run the delivery worker inside the API process. Off by default: the
+   * standalone API only enqueues, and separate worker processes
+   * (`npm run worker`) execute deliveries. Set to 1 for single-process
+   * local runs (and the demo) where no separate worker is started.
+   */
+  inProcessWorker: boolean;
+  /** How long a worker's claim on a delivery lasts before another
+   *  worker may reclaim the job. Workers heartbeat to renew it. */
+  workerLeaseMs: number;
+  /** Identity stamped on this process's claims. Null = generate one. */
+  workerId: string | null;
 }
 
 function boolFromEnv(name: string, fallback: boolean): boolean {
@@ -39,6 +51,9 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     deliveryTimeoutMs: intFromEnv("RELAYPOST_DELIVERY_TIMEOUT_MS", 5000),
     pollIntervalMs: intFromEnv("RELAYPOST_POLL_INTERVAL_MS", 250),
     allowPrivateEndpoints: boolFromEnv("RELAYPOST_ALLOW_PRIVATE_ENDPOINTS", false),
+    inProcessWorker: boolFromEnv("RELAYPOST_INPROCESS_WORKER", false),
+    workerLeaseMs: intFromEnv("RELAYPOST_WORKER_LEASE_MS", 30_000),
+    workerId: process.env.RELAYPOST_WORKER_ID || null,
     ...overrides,
   };
 }

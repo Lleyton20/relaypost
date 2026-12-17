@@ -24,6 +24,10 @@ services:
       RELAYPOST_API_KEY: ${RELAYPOST_API_KEY:-dev-only-key}
       RELAYPOST_DB: /data/relaypost.db
       RELAYPOST_ALLOW_PRIVATE_ENDPOINTS: "1"
+      # This demo stack runs no separate worker container, so the API
+      # process embeds the delivery worker. A real deployment instead
+      # runs `npm run worker` processes against the same database.
+      RELAYPOST_INPROCESS_WORKER: "1"
     volumes:
       - relaypost-data:/data
     depends_on:

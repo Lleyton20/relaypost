@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { hostname } from "node:os";
 import type { Config } from "./config.js";
 import { silentLogger, type Logger } from "./logger.js";
 import { backoffDelayMs } from "./backoff.js";
@@ -14,6 +16,17 @@ export interface DelivererOptions {
   log?: Logger;
   /** DNS resolver override (tests); defaults to real DNS lookups. */
   resolveFn?: ResolveFn;
+  /**
+   * Distributed mode: claim deliveries from the shared store with a
+   * lease instead of scanning due rows, so any number of worker
+   * processes can run against the same database without ever taking
+   * the same job. Used by the standalone worker (`npm run worker`).
+   */
+  distributed?: boolean;
+  /** Identity stamped on claims in distributed mode. */
+  workerId?: string;
+  /** Claim lease length in ms in distributed mode (heartbeat-renewed). */
+  leaseMs?: number;
 }
 
 /**
@@ -21,6 +34,12 @@ export interface DelivererOptions {
  * records every attempt, and either marks the delivery succeeded, schedules
  * the next retry with jittered exponential backoff, or moves it to the
  * dead-letter state once the attempt budget is exhausted.
+ *
+ * It runs in two modes. In-process mode (the default here) scans for due
+ * deliveries directly — right for a single process. Distributed mode
+ * claims each delivery with a time-limited lease first, so any number of
+ * standalone worker processes (`npm run worker`) can share one database
+ * and scale out without duplicating work.
  *
  * Delivery is at-least-once: if the process dies after the receiver handled
  * the request but before the result is recorded, the event is sent again.
@@ -34,6 +53,10 @@ export class Deliverer {
   private readonly now: () => number;
   private readonly log: Logger;
   private readonly resolveFn?: ResolveFn;
+  private readonly distributed: boolean;
+  /** This worker's claim identity (distributed mode only). */
+  readonly workerId: string;
+  private readonly leaseMs: number;
 
   constructor(
     private readonly store: Store,
@@ -45,6 +68,12 @@ export class Deliverer {
     this.now = options.now ?? Date.now;
     this.log = options.log ?? silentLogger;
     this.resolveFn = options.resolveFn;
+    this.distributed = options.distributed ?? false;
+    this.workerId =
+      options.workerId ??
+      config.workerId ??
+      `worker_${hostname()}_${process.pid}_${randomUUID().slice(0, 8)}`;
+    this.leaseMs = options.leaseMs ?? config.workerLeaseMs;
   }
 
   start(): void {
@@ -68,6 +97,7 @@ export class Deliverer {
     if (this.running) return 0; // never overlap ticks
     this.running = true;
     try {
+      if (this.distributed) return await this.processClaimed();
       const due = this.store.dueDeliveries(this.now());
       for (const delivery of due) {
         await this.attempt(delivery);
@@ -75,6 +105,53 @@ export class Deliverer {
       return due.length;
     } finally {
       this.running = false;
+    }
+  }
+
+  /**
+   * Distributed mode: claim jobs from the shared store one at a time
+   * until none are claimable. Each claim is an atomic lease (see
+   * Store.claimNextDelivery), so other worker processes running this
+   * same loop can never take a job this worker holds.
+   */
+  private async processClaimed(): Promise<number> {
+    let attempted = 0;
+    for (;;) {
+      const delivery = this.store.claimNextDelivery(this.workerId, this.now(), this.leaseMs);
+      if (!delivery) return attempted;
+      await this.attemptClaimed(delivery);
+      attempted += 1;
+    }
+  }
+
+  /**
+   * Attempt a claimed delivery while heartbeating the lease: a slow
+   * receiver must not let the lease lapse mid-flight, or another worker
+   * would reclaim the job and deliver it twice at the same time. If the
+   * heartbeat reports the lease was lost anyway, the attempt still
+   * finishes and records its outcome — delivery stays at-least-once and
+   * receivers dedupe on the event id, so a rare double-send is safe.
+   */
+  private async attemptClaimed(delivery: Delivery): Promise<void> {
+    const heartbeat = setInterval(() => {
+      const renewed = this.store.renewLease(
+        delivery.id,
+        this.workerId,
+        this.now(),
+        this.leaseMs,
+      );
+      if (!renewed) {
+        this.log("warn", "worker_lease_lost", {
+          workerId: this.workerId,
+          deliveryId: delivery.id,
+        });
+      }
+    }, Math.max(10, Math.floor(this.leaseMs / 3)));
+    heartbeat.unref();
+    try {
+      await this.attempt(delivery);
+    } finally {
+      clearInterval(heartbeat);
     }
   }
 

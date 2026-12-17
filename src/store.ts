@@ -28,6 +28,10 @@ export interface Delivery {
   status: DeliveryStatus;
   attempts: number;
   nextAttemptAt: number;
+  /** Worker id holding the delivery lease, or null when unclaimed. */
+  claimedBy: string | null;
+  /** Epoch ms when the current lease expires and the job can be reclaimed. */
+  leaseExpiresAt: number | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -72,6 +76,11 @@ function toDelivery(row: Row): Delivery {
     status: String(row.status) as DeliveryStatus,
     attempts: Number(row.attempts),
     nextAttemptAt: Number(row.next_attempt_at),
+    claimedBy: row.claimed_by === null || row.claimed_by === undefined ? null : String(row.claimed_by),
+    leaseExpiresAt:
+      row.lease_expires_at === null || row.lease_expires_at === undefined
+        ? null
+        : Number(row.lease_expires_at),
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
   };
@@ -182,6 +191,8 @@ export class Store {
       status: "pending",
       attempts: 0,
       nextAttemptAt: now,
+      claimedBy: null,
+      leaseExpiresAt: null,
       createdAt: now,
       updatedAt: now,
     }));
@@ -234,17 +245,76 @@ export class Store {
     return row ? toDelivery(row) : null;
   }
 
-  /** Deliveries whose next attempt is due. The worker polls this. */
+  /**
+   * Deliveries whose next attempt is due and not currently leased to a
+   * worker. The in-process worker polls this; standalone workers use
+   * claimNextDelivery instead so two processes never take the same job.
+   */
   dueDeliveries(now: number, limit = 50): Delivery[] {
     return (
       this.db
         .prepare(
           `SELECT * FROM deliveries
            WHERE status = 'pending' AND next_attempt_at <= ?
+             AND (claimed_by IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)
            ORDER BY next_attempt_at LIMIT ?`,
         )
-        .all(now, limit) as Row[]
+        .all(now, now, limit) as Row[]
     ).map(toDelivery);
+  }
+
+  /**
+   * Atomically claim the oldest due delivery for `workerId`.
+   *
+   * The claim is a single conditional UPDATE: it only lands when the row
+   * is still pending and either unclaimed or its previous lease has
+   * expired. SQLite runs each statement atomically, so when two workers
+   * race for the same row exactly one UPDATE matches and the other
+   * affects zero rows — the loser moves on to the next candidate. The
+   * lease is time-limited: if the claiming worker dies, the lease
+   * expires and another worker can claim the job (at-least-once).
+   *
+   * Returns the claimed delivery, or null when nothing is claimable.
+   */
+  claimNextDelivery(workerId: string, now: number, leaseMs: number): Delivery | null {
+    const candidates = this.db
+      .prepare(
+        `SELECT id FROM deliveries
+         WHERE status = 'pending' AND next_attempt_at <= ?
+           AND (claimed_by IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)
+         ORDER BY next_attempt_at LIMIT 20`,
+      )
+      .all(now, now) as Row[];
+    const claim = this.db.prepare(
+      `UPDATE deliveries
+       SET claimed_by = ?, lease_expires_at = ?, updated_at = ?
+       WHERE id = ? AND status = 'pending'
+         AND (claimed_by IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)`,
+    );
+    for (const candidate of candidates) {
+      const id = String(candidate.id);
+      const result = claim.run(workerId, now + leaseMs, now, id, now);
+      if (Number(result.changes) === 1) {
+        return this.getDelivery(id);
+      }
+      // Lost the race for this row; try the next candidate.
+    }
+    return null;
+  }
+
+  /**
+   * Extend the lease on a delivery this worker already holds (heartbeat
+   * while a slow delivery is in flight). Returns false when the lease
+   * was lost — expired and reclaimed, or the delivery finished.
+   */
+  renewLease(deliveryId: string, workerId: string, now: number, leaseMs: number): boolean {
+    const result = this.db
+      .prepare(
+        `UPDATE deliveries SET lease_expires_at = ?, updated_at = ?
+         WHERE id = ? AND claimed_by = ? AND status = 'pending'`,
+      )
+      .run(now + leaseMs, now, deliveryId, workerId);
+    return Number(result.changes) === 1;
   }
 
   recordAttempt(attempt: Omit<DeliveryAttempt, "id">): DeliveryAttempt {
@@ -278,9 +348,15 @@ export class Store {
     id: string,
     patch: { status: DeliveryStatus; attempts: number; nextAttemptAt: number },
   ): void {
+    // Recording an attempt outcome releases the worker lease: the job is
+    // either finished (succeeded/dead) or back in the pool for its next
+    // scheduled attempt, claimable by any worker when it comes due.
     this.db
       .prepare(
-        "UPDATE deliveries SET status = ?, attempts = ?, next_attempt_at = ?, updated_at = ? WHERE id = ?",
+        `UPDATE deliveries
+         SET status = ?, attempts = ?, next_attempt_at = ?,
+             claimed_by = NULL, lease_expires_at = NULL, updated_at = ?
+         WHERE id = ?`,
       )
       .run(patch.status, patch.attempts, patch.nextAttemptAt, Date.now(), id);
   }

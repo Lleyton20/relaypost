@@ -210,7 +210,7 @@ never sets it. The packaging files are covered by automated tests
 Compose wiring) so a careless edit fails CI like a code regression.
 
 **"What did you test, and how?"**
-48 tests: unit tests for signing (tamper, wrong secret, replay window) and
+57 tests: unit tests for signing (tamper, wrong secret, replay window) and
 backoff (ceiling, cap, jitter spread); API tests via Fastify injection
 (auth, validation, fan-out, idempotency, replay conflicts); delivery
 tests against a real local HTTP server that fails on cue — retry-then-
@@ -231,13 +231,19 @@ system breaks is part of engineering it.
 
 ## Numbers you can honestly cite
 
-- 53 automated tests, all passing; CI runs typecheck + tests on push.
+- 57 automated tests, all passing; CI runs typecheck + tests on push.
   Five of them cover the distributed worker: no double-claim, expired
   leases reclaimable, heartbeat renewal, concurrent workers splitting
   jobs with no overlap, and dead-letter + replay under a claiming worker.
 - Demo: flaky receiver fails twice, third attempt succeeds; duplicate
   publish with the same idempotency key is deduplicated.
 - Default retry budget: 5 attempts, backoff base 1s, cap 60s, full jitter.
-- No users, no production traffic, no benchmarks — it's a portfolio
-  project that implements the real semantics, and saying so plainly is
-  stronger than inventing scale.
+- Load test (2026-12-18, loopback, small shared 1.5-vCPU VM, method in
+  README): 200 events at concurrency 20 published at 607/s and all 200
+  delivered end-to-end in 0.642s (312/s); 500 at concurrency 50
+  published at 838/s, all delivered in 1.216s (411/s). Publish p95
+  grows with concurrency (114ms → 325ms) — the single SQLite store is
+  the bottleneck, and I say so instead of hiding it.
+- No users, no production traffic — it's a portfolio project that
+  implements the real semantics, and saying so plainly is stronger
+  than inventing scale.

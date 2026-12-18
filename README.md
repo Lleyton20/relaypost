@@ -80,7 +80,7 @@ one structured JSON log line, and `/metrics` summarizes the run.
 npm install
 npm run demo     # self-contained: boots RelayPost + a flaky receiver,
                  # publishes an event, retries until it lands
-npm test         # 53 tests
+npm test         # 57 tests
 npm start        # API only (enqueues) — plus, in a second terminal:
 npm run worker   # worker process that claims and delivers jobs
 ```
@@ -330,6 +330,28 @@ default off — run `npm run worker` processes instead),
 - **Single shared API key.** Right scope for single-tenant. Multi-tenancy
   would start with per-tenant keys and endpoint ownership.
 
+## Load test (measured, method included)
+
+```bash
+npm run loadtest -- --events 200 --concurrency 20
+npm run loadtest -- --events 500 --concurrency 50
+```
+
+The harness boots RelayPost plus an always-accepting receiver in one
+process on loopback, publishes at bounded concurrency, and waits until
+every delivery succeeds. Measured 2026-12-18 on a small shared VM
+(1.5 vCPU) — loopback only, so this is RelayPost + SQLite on one host,
+not a network or production figure:
+
+| Run | Publish | Publish latency p50 / p95 | End-to-end delivered |
+|---|---|---|---|
+| 200 events, concurrency 20 | 607/s, 0 failed | 22.4ms / 114.1ms | 200/200 in 0.642s (312/s) |
+| 500 events, concurrency 50 | 838/s, 0 failed | 23.8ms / 325.4ms | 500/500 in 1.216s (411/s) |
+
+What to notice: publish latency's tail grows with concurrency on this
+small host (the single SQLite store serializes writes) — that is the
+honest bottleneck, and the numbers vary run to run with host load.
+
 ## Scope & limitations
 
 This is a focused, single-host implementation of the delivery core (the
@@ -348,7 +370,7 @@ npm test           # node:test via tsx
 npm run typecheck
 ```
 
-53 tests cover signature round-trip/tampering/replay-window, backoff
+57 tests cover signature round-trip/tampering/replay-window, backoff
 ceilings/cap/jitter spread, API auth, endpoint validation, subscription
 fan-out, idempotent publish, retry-then-succeed, dead-letter + replay with
 history preserved, network-error attempts, the attempt-log API,
@@ -361,8 +383,10 @@ never followed), and Docker packaging (pinned base image, non-root user,
 services and env wiring), and distributed workers (two workers cannot
 claim the same job, an expired lease is reclaimable, heartbeats renew a
 lease, concurrent workers split jobs with no overlap, and a claimed job
-dead-letters and replays). Delivery tests run against a real local HTTP
-receiver, not mocks.
+dead-letters and replays), and load-test helpers (concurrency bound
+respected with order preserved, throughput/latency summary math,
+null-not-zero rates when nothing ran). Delivery tests run against a
+real local HTTP receiver, not mocks.
 
 ## Project layout
 
@@ -377,11 +401,13 @@ src/
   logger.ts     structured JSON logging
   metrics.ts    percentiles + Prometheus exposition
   ssrf.ts       endpoint-URL SSRF guard (registration + delivery re-check)
+  loadtest.ts   bounded-concurrency runner + load-run summary math
   app.ts        Fastify HTTP API
   index.ts      API entrypoint (enqueues; worker embedded only if configured)
   worker.ts     standalone worker entrypoint (npm run worker)
 examples/
   demo.ts       end-to-end demo (flaky receiver, retries, dedupe)
+  load-test.ts  load harness (npm run loadtest -- --events N --concurrency C)
   receiver.ts   standalone signature-verifying receiver
 test/           node:test suites
 Dockerfile        pinned Node 22 image: non-root, /health healthcheck

@@ -10,7 +10,8 @@
     "typecheck": "tsc --noEmit",
     "test": "tsx --test test/*.test.ts",
     "demo": "tsx examples/demo.ts",
-    "receiver": "tsx examples/receiver.ts"
+    "receiver": "tsx examples/receiver.ts",
+    "loadtest": "tsx examples/load-test.ts"
   },
   "engines": {
     "node": ">=22"

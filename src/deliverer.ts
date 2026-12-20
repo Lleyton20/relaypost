@@ -245,6 +245,12 @@ export class Deliverer {
         attempts: attemptsMade,
         nextAttemptAt: delivery.nextAttemptAt,
       });
+      this.store.recordEndpointOutcome(
+        endpoint.id,
+        "succeeded",
+        this.config.endpointFailureThreshold,
+        this.now(),
+      );
       this.log("info", "delivery_succeeded", {
         eventId: event.id,
         deliveryId: delivery.id,
@@ -259,6 +265,18 @@ export class Deliverer {
         attempts: attemptsMade,
         nextAttemptAt: delivery.nextAttemptAt,
       });
+      const autoDisabled = this.store.recordEndpointOutcome(
+        endpoint.id,
+        "dead",
+        this.config.endpointFailureThreshold,
+        this.now(),
+      );
+      if (autoDisabled) {
+        this.log("warn", "endpoint_auto_disabled", {
+          endpointId: endpoint.id,
+          failureThreshold: this.config.endpointFailureThreshold,
+        });
+      }
       this.log("warn", "delivery_dead_lettered", {
         eventId: event.id,
         deliveryId: delivery.id,

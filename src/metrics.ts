@@ -16,6 +16,10 @@ export interface LatencySummary {
 export interface EndpointMetrics {
   endpointId: string;
   url: string;
+  /** True when the endpoint is disabled (auto circuit breaker or manual). */
+  disabled: boolean;
+  /** Dead-lettered deliveries in a row; reset by any success. */
+  consecutiveFailures: number;
   deliveries: { pending: number; succeeded: number; dead: number };
   attempts: number;
   /** Share of attempts that got a 2xx; null when there are no attempts. */
@@ -82,6 +86,11 @@ function gauge(name: string, help: string, value: number | null): string {
 export function toPrometheus(m: MetricsSnapshot): string {
   const parts = [
     gauge("relaypost_endpoints", "Registered endpoints", m.endpoints),
+    gauge(
+      "relaypost_endpoints_disabled",
+      "Endpoints currently disabled (auto circuit breaker or manual)",
+      m.perEndpoint.filter((ep) => ep.disabled).length,
+    ),
     gauge("relaypost_events_total", "Events published (all time)", m.events),
     gauge("relaypost_deliveries_pending", "Deliveries waiting or retrying", m.deliveries.pending),
     gauge("relaypost_deliveries_succeeded", "Deliveries that landed (all time)", m.deliveries.succeeded),

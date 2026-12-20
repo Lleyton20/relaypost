@@ -9,6 +9,12 @@ export interface Endpoint {
   eventTypes: string[];
   secret: string;
   createdAt: number;
+  /** True once the endpoint has been disabled (auto or manual). */
+  disabled: boolean;
+  /** Epoch ms when the endpoint was disabled; null while enabled. */
+  disabledAt: number | null;
+  /** Dead-lettered deliveries in a row; reset by any success. */
+  consecutiveFailures: number;
 }
 
 export interface EventRecord {
@@ -55,6 +61,12 @@ function toEndpoint(row: Row): Endpoint {
     eventTypes: JSON.parse(String(row.event_types)) as string[],
     secret: String(row.secret),
     createdAt: Number(row.created_at),
+    disabled: row.disabled_at !== null && row.disabled_at !== undefined,
+    disabledAt:
+      row.disabled_at === null || row.disabled_at === undefined
+        ? null
+        : Number(row.disabled_at),
+    consecutiveFailures: Number(row.consecutive_failures ?? 0),
   };
 }
 
@@ -109,6 +121,9 @@ export class Store {
       eventTypes,
       secret: generateSecret(),
       createdAt: Date.now(),
+      disabled: false,
+      disabledAt: null,
+      consecutiveFailures: 0,
     };
     this.db
       .prepare(
@@ -149,9 +164,70 @@ export class Store {
   }
 
   endpointsForEventType(type: string): Endpoint[] {
+    // A disabled endpoint receives no new deliveries until re-enabled;
+    // events published meanwhile are stored, just not fanned out to it.
     return this.listEndpoints().filter(
-      (ep) => ep.eventTypes.includes("*") || ep.eventTypes.includes(type),
+      (ep) =>
+        !ep.disabled &&
+        (ep.eventTypes.includes("*") || ep.eventTypes.includes(type)),
     );
+  }
+
+  /**
+   * Record a finished delivery against its endpoint's health counter.
+   * A success resets the consecutive-failure count; a dead-letter
+   * increments it, and when the count reaches `failureThreshold`
+   * (when > 0) the endpoint is auto-disabled. Returns true only when
+   * this outcome is the one that disabled the endpoint.
+   */
+  recordEndpointOutcome(
+    endpointId: string,
+    outcome: "succeeded" | "dead",
+    failureThreshold: number,
+    now: number,
+  ): boolean {
+    const endpoint = this.getEndpoint(endpointId);
+    if (!endpoint) return false;
+    if (outcome === "succeeded") {
+      if (endpoint.consecutiveFailures !== 0) {
+        this.db
+          .prepare("UPDATE endpoints SET consecutive_failures = 0 WHERE id = ?")
+          .run(endpointId);
+      }
+      return false;
+    }
+    const failures = endpoint.consecutiveFailures + 1;
+    const trips =
+      failureThreshold > 0 && failures >= failureThreshold && !endpoint.disabled;
+    this.db
+      .prepare(
+        "UPDATE endpoints SET consecutive_failures = ?, disabled_at = ? WHERE id = ?",
+      )
+      .run(failures, trips ? now : endpoint.disabledAt, endpointId);
+    return trips;
+  }
+
+  /**
+   * Manually disable or re-enable an endpoint. Re-enabling also resets
+   * the consecutive-failure counter, so the endpoint gets a fresh
+   * budget before the breaker can trip again. Returns the updated
+   * endpoint, or null when it does not exist.
+   */
+  setEndpointDisabled(id: string, disabled: boolean, now: number): Endpoint | null {
+    const endpoint = this.getEndpoint(id);
+    if (!endpoint) return null;
+    if (disabled) {
+      this.db
+        .prepare("UPDATE endpoints SET disabled_at = ? WHERE id = ?")
+        .run(now, id);
+    } else {
+      this.db
+        .prepare(
+          "UPDATE endpoints SET disabled_at = NULL, consecutive_failures = 0 WHERE id = ?",
+        )
+        .run(id);
+    }
+    return this.getEndpoint(id);
   }
 
   // --- events --------------------------------------------------------------
@@ -254,10 +330,12 @@ export class Store {
     return (
       this.db
         .prepare(
-          `SELECT * FROM deliveries
-           WHERE status = 'pending' AND next_attempt_at <= ?
-             AND (claimed_by IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)
-           ORDER BY next_attempt_at LIMIT ?`,
+          `SELECT d.* FROM deliveries d
+           JOIN endpoints e ON e.id = d.endpoint_id
+           WHERE d.status = 'pending' AND d.next_attempt_at <= ?
+             AND e.disabled_at IS NULL
+             AND (d.claimed_by IS NULL OR d.lease_expires_at IS NULL OR d.lease_expires_at <= ?)
+           ORDER BY d.next_attempt_at LIMIT ?`,
         )
         .all(now, now, limit) as Row[]
     ).map(toDelivery);
@@ -279,16 +357,20 @@ export class Store {
   claimNextDelivery(workerId: string, now: number, leaseMs: number): Delivery | null {
     const candidates = this.db
       .prepare(
-        `SELECT id FROM deliveries
-         WHERE status = 'pending' AND next_attempt_at <= ?
-           AND (claimed_by IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)
-         ORDER BY next_attempt_at LIMIT 20`,
+        `SELECT d.id FROM deliveries d
+         JOIN endpoints e ON e.id = d.endpoint_id
+         WHERE d.status = 'pending' AND d.next_attempt_at <= ?
+           AND e.disabled_at IS NULL
+           AND (d.claimed_by IS NULL OR d.lease_expires_at IS NULL OR d.lease_expires_at <= ?)
+         ORDER BY d.next_attempt_at LIMIT 20`,
       )
       .all(now, now) as Row[];
     const claim = this.db.prepare(
       `UPDATE deliveries
        SET claimed_by = ?, lease_expires_at = ?, updated_at = ?
        WHERE id = ? AND status = 'pending'
+         AND EXISTS (SELECT 1 FROM endpoints e
+                     WHERE e.id = deliveries.endpoint_id AND e.disabled_at IS NULL)
          AND (claimed_by IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)`,
     );
     for (const candidate of candidates) {
@@ -422,6 +504,8 @@ export class Store {
       return {
         endpointId: ep.id,
         url: ep.url,
+        disabled: ep.disabled,
+        consecutiveFailures: ep.consecutiveFailures,
         deliveries: {
           pending: byStatus("pending"),
           succeeded: byStatus("succeeded"),

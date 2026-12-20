@@ -31,6 +31,10 @@ are no native dependencies). Requires Node 22+.
   targets (including cloud metadata), local names, and URL credentials
   are rejected, DNS answers must be entirely public, and redirects are
   never followed
+- **Circuit breaker for dead receivers** — an endpoint whose deliveries
+  dead-letter 3 times in a row (configurable) is auto-disabled: new
+  events stop fanning out to it and its pending deliveries pause, until
+  an operator re-enables it with one call; any success resets the count
 - **Docker-ready** — a pinned Node 22 image (non-root user, `/health`
   healthcheck, SQLite on a named volume) plus a Compose stack that runs
   RelayPost and the demo receiver with one command
@@ -176,6 +180,18 @@ flowchart LR
    delivery is `dead`. Once the receiver is fixed,
    `POST /deliveries/:id/replay` re-queues it with a fresh budget; the
    attempt history is preserved.
+6. **Circuit breaker.** Each dead-letter increments the endpoint's
+   consecutive-failure counter and each success resets it. At the
+   threshold (default 3, `RELAYPOST_ENDPOINT_FAILURE_THRESHOLD`; 0 turns
+   the breaker off) the endpoint is disabled and an
+   `endpoint_auto_disabled` warning is logged: publishing still stores
+   events, but no new deliveries are created for that endpoint and its
+   pending deliveries are not attempted. `POST /endpoints/:id/enable`
+   re-enables it with the counter reset; `POST /endpoints/:id/disable`
+   pauses an endpoint manually. Endpoint state (`disabled`,
+   `disabledAt`, `consecutiveFailures`) is visible in the endpoint API
+   and per-endpoint metrics, plus a `relaypost_endpoints_disabled`
+   Prometheus gauge.
 
 Delivery is **at-least-once**: if RelayPost crashes after a receiver handled
 a request but before recording the result, the event is sent again.
@@ -228,6 +244,8 @@ All endpoints except `GET /health` require header `x-api-key: <key>`.
 | GET | `/endpoints` | List endpoints (secrets hidden) |
 | GET | `/endpoints/:id` | Get one endpoint |
 | DELETE | `/endpoints/:id` | Delete endpoint and its deliveries |
+| POST | `/endpoints/:id/disable` | Pause an endpoint (no fan-out, no attempts) until enabled |
+| POST | `/endpoints/:id/enable` | Re-enable an endpoint and reset its failure counter |
 | POST | `/events` | Publish `{type, payload}`; optional `Idempotency-Key` header → 202, or 200 if deduplicated |
 | GET | `/events/:id` | Event plus its deliveries |
 | GET | `/deliveries?status=pending\|succeeded\|dead` | List deliveries, optionally filtered |
@@ -301,7 +319,9 @@ See [`.env.example`](.env.example). The knobs that matter:
 `RELAYPOST_INPROCESS_WORKER` (embed the worker in the API process;
 default off — run `npm run worker` processes instead),
 `RELAYPOST_WORKER_LEASE_MS` (claim lease length for workers),
-`RELAYPOST_WORKER_ID` (optional fixed worker identity).
+`RELAYPOST_WORKER_ID` (optional fixed worker identity),
+`RELAYPOST_ENDPOINT_FAILURE_THRESHOLD` (consecutive dead-letters that
+auto-disable an endpoint; default 3, 0 = never).
 
 ## Design decisions & tradeoffs
 
@@ -329,6 +349,12 @@ default off — run `npm run worker` processes instead),
   deduplication, plus idempotency keys on the publish side.
 - **Single shared API key.** Right scope for single-tenant. Multi-tenancy
   would start with per-tenant keys and endpoint ownership.
+- **Dead-letter counting as the breaker signal.** The breaker counts
+  *deliveries* that exhausted their whole retry budget, not individual
+  failed attempts — one flaky afternoon of retries that eventually lands
+  never trips it, and a single success clears the count. Disabling is
+  a pause, not a delete: history, pending deliveries, and the signing
+  secret all survive, and re-enabling is one call.
 
 ## Load test (measured, method included)
 
@@ -357,8 +383,13 @@ honest bottleneck, and the numbers vary run to run with host load.
 This is a focused, single-host implementation of the delivery core (the
 API and worker tiers are separate processes; several workers can share
 the store). It does
-not include: multi-tenancy, endpoint health dashboards or alerting, payload
-schema validation, or ordering guarantees across events. SSRF protection
+not include: multi-tenancy, endpoint health dashboards, an outbound
+alert when the circuit breaker trips (the trip is logged as
+`endpoint_auto_disabled` and visible in metrics, but nothing pages
+anyone yet), payload
+schema validation, or ordering guarantees across events. Events
+published while an endpoint is disabled are stored but not fanned out
+to it — re-enabling does not backfill them. SSRF protection
 is included (see above) with one named residual risk: validated-address
 pinning is not implemented, so the check-then-connect DNS race remains.
 Those are deliberate cuts, listed here rather than hidden.
@@ -370,7 +401,7 @@ npm test           # node:test via tsx
 npm run typecheck
 ```
 
-57 tests cover signature round-trip/tampering/replay-window, backoff
+64 tests cover signature round-trip/tampering/replay-window, backoff
 ceilings/cap/jitter spread, API auth, endpoint validation, subscription
 fan-out, idempotent publish, retry-then-succeed, dead-letter + replay with
 history preserved, network-error attempts, the attempt-log API,
@@ -385,7 +416,12 @@ claim the same job, an expired lease is reclaimable, heartbeats renew a
 lease, concurrent workers split jobs with no overlap, and a claimed job
 dead-letters and replays), and load-test helpers (concurrency bound
 respected with order preserved, throughput/latency summary math,
-null-not-zero rates when nothing ran). Delivery tests run against a
+null-not-zero rates when nothing ran), and the endpoint circuit
+breaker (consecutive-failure counting with success reset, threshold 0
+never trips, disabled endpoints get no fan-out and no attempts in
+either worker mode, re-enable resets the counter, end-to-end
+auto-disable against a failing receiver, disable/enable API with 404s,
+metrics + Prometheus exposure). Delivery tests run against a
 real local HTTP receiver, not mocks.
 
 ## Project layout

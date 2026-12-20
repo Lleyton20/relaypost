@@ -20,7 +20,9 @@ export function openDb(path: string): Db {
       url         TEXT NOT NULL,
       event_types TEXT NOT NULL,          -- JSON array, ["*"] means all events
       secret      TEXT NOT NULL,
-      created_at  INTEGER NOT NULL        -- epoch ms
+      created_at  INTEGER NOT NULL,       -- epoch ms
+      disabled_at INTEGER,                -- epoch ms when auto/manual disabled; NULL = enabled
+      consecutive_failures INTEGER NOT NULL DEFAULT 0  -- consecutive dead-lettered deliveries
     );
 
     CREATE TABLE IF NOT EXISTS events (
@@ -70,6 +72,19 @@ export function openDb(path: string): Db {
   }
   if (!names.has("lease_expires_at")) {
     db.exec("ALTER TABLE deliveries ADD COLUMN lease_expires_at INTEGER");
+  }
+  // Migration for databases created before endpoint auto-disable existed.
+  const endpointColumns = db
+    .prepare("PRAGMA table_info(endpoints)")
+    .all() as unknown as { name: string }[];
+  const endpointNames = new Set(endpointColumns.map((c) => c.name));
+  if (!endpointNames.has("disabled_at")) {
+    db.exec("ALTER TABLE endpoints ADD COLUMN disabled_at INTEGER");
+  }
+  if (!endpointNames.has("consecutive_failures")) {
+    db.exec(
+      "ALTER TABLE endpoints ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0",
+    );
   }
   return db;
 }

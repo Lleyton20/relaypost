@@ -130,6 +130,23 @@ export function buildApp(
     return reply.code(204).send();
   });
 
+  // Circuit-breaker controls. Disabling pauses an endpoint immediately:
+  // no new deliveries are fanned out to it and pending ones are not
+  // attempted. Enabling resets its consecutive-failure counter.
+  app.post<{ Params: { id: string } }>("/endpoints/:id/disable", async (request, reply) => {
+    const endpoint = store.setEndpointDisabled(request.params.id, true, Date.now());
+    if (!endpoint) return reply.code(404).send({ error: "endpoint not found" });
+    const { secret: _secret, ...rest } = endpoint;
+    return rest;
+  });
+
+  app.post<{ Params: { id: string } }>("/endpoints/:id/enable", async (request, reply) => {
+    const endpoint = store.setEndpointDisabled(request.params.id, false, Date.now());
+    if (!endpoint) return reply.code(404).send({ error: "endpoint not found" });
+    const { secret: _secret, ...rest } = endpoint;
+    return rest;
+  });
+
   // --- events --------------------------------------------------------------
   app.post<{ Body: PublishEventBody }>("/events", async (request, reply) => {
     const { type, payload } = request.body ?? {};

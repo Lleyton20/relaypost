@@ -97,6 +97,24 @@ Same reason API keys are shown once: if the list endpoint returned secrets,
 anyone who compromises a read-only view gets signing keys. The secret is
 returned at creation and never exposed again.
 
+**Why auto-disable endpoints that keep dead-lettering?**
+A receiver that is down for good otherwise keeps absorbing publish
+fan-out and retry work forever, and its dead-letter queue grows until
+nobody trusts it. The breaker counts *consecutive dead-lettered
+deliveries* — a delivery only counts after it exhausted its full retry
+budget, so transient flakiness never trips it, and any success resets
+the count to zero. At the threshold (default 3, configurable,
+`RELAYPOST_ENDPOINT_FAILURE_THRESHOLD`) the endpoint is paused:
+publishing still stores events, but creates no deliveries for it, and
+workers skip its pending deliveries in both scan and claim modes (the
+claim UPDATE itself re-checks the endpoint is enabled, closing the
+race where an endpoint is disabled between selecting and claiming).
+Disabling is a pause, not a delete — history and pending work survive,
+and `POST /endpoints/:id/enable` resumes with a fresh counter. Honest
+limits: events published while disabled are not backfilled on
+re-enable, and the trip is logged (`endpoint_auto_disabled`) and
+visible in metrics, but no outbound alert is sent yet.
+
 **Why Fastify + node:sqlite?**
 Fastify is fast, typed, and small. `node:sqlite` ships with Node 22+, so
 the project has zero native dependencies — `npm install` just works, which
@@ -231,10 +249,13 @@ system breaks is part of engineering it.
 
 ## Numbers you can honestly cite
 
-- 57 automated tests, all passing; CI runs typecheck + tests on push.
+- 64 automated tests, all passing; CI runs typecheck + tests on push.
   Five of them cover the distributed worker: no double-claim, expired
   leases reclaimable, heartbeat renewal, concurrent workers splitting
   jobs with no overlap, and dead-letter + replay under a claiming worker.
+  Seven cover the endpoint circuit breaker, including an end-to-end run
+  where a failing receiver dead-letters twice and the endpoint disables
+  itself, after which a third event is stored with no delivery created.
 - Demo: flaky receiver fails twice, third attempt succeeds; duplicate
   publish with the same idempotency key is deduplicated.
 - Default retry budget: 5 attempts, backoff base 1s, cap 60s, full jitter.

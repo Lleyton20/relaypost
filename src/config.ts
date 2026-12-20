@@ -22,6 +22,13 @@ export interface Config {
   workerLeaseMs: number;
   /** Identity stamped on this process's claims. Null = generate one. */
   workerId: string | null;
+  /**
+   * Circuit breaker: an endpoint is auto-disabled after this many
+   * consecutive dead-lettered deliveries, so a receiver that is down
+   * for good stops consuming publish/delivery work until an operator
+   * re-enables it. 0 disables the breaker (never auto-disable).
+   */
+  endpointFailureThreshold: number;
 }
 
 function boolFromEnv(name: string, fallback: boolean): boolean {
@@ -40,6 +47,18 @@ function intFromEnv(name: string, fallback: number): number {
   return parsed;
 }
 
+function nonNegativeIntFromEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (Number.isNaN(parsed) || parsed < 0) {
+    throw new Error(
+      `Environment variable ${name} must be a non-negative integer, got "${raw}"`,
+    );
+  }
+  return parsed;
+}
+
 export function loadConfig(overrides: Partial<Config> = {}): Config {
   return {
     port: intFromEnv("PORT", 3000),
@@ -54,6 +73,10 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     inProcessWorker: boolFromEnv("RELAYPOST_INPROCESS_WORKER", false),
     workerLeaseMs: intFromEnv("RELAYPOST_WORKER_LEASE_MS", 30_000),
     workerId: process.env.RELAYPOST_WORKER_ID || null,
+    endpointFailureThreshold: nonNegativeIntFromEnv(
+      "RELAYPOST_ENDPOINT_FAILURE_THRESHOLD",
+      3,
+    ),
     ...overrides,
   };
 }

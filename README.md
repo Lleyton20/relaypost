@@ -35,6 +35,10 @@ are no native dependencies). Requires Node 22+.
   dead-letter 3 times in a row (configurable) is auto-disabled: new
   events stop fanning out to it and its pending deliveries pause, until
   an operator re-enables it with one call; any success resets the count
+- **Operator alerts** — when the breaker trips, one signed alert POST
+  goes to the operator's own webhook (`RELAYPOST_ALERT_WEBHOOK_URL`),
+  carrying only which endpoint died and when — never an event payload
+  or a secret; a failed alert is logged and never changes a delivery
 - **Docker-ready** — a pinned Node 22 image (non-root user, `/health`
   healthcheck, SQLite on a named volume) plus a Compose stack that runs
   RelayPost and the demo receiver with one command
@@ -84,7 +88,7 @@ one structured JSON log line, and `/metrics` summarizes the run.
 npm install
 npm run demo     # self-contained: boots RelayPost + a flaky receiver,
                  # publishes an event, retries until it lands
-npm test         # 57 tests
+npm test         # 72 tests
 npm start        # API only (enqueues) — plus, in a second terminal:
 npm run worker   # worker process that claims and delivers jobs
 ```
@@ -192,6 +196,26 @@ flowchart LR
    `disabledAt`, `consecutiveFailures`) is visible in the endpoint API
    and per-endpoint metrics, plus a `relaypost_endpoints_disabled`
    Prometheus gauge.
+7. **Operator alert on a trip.** If `RELAYPOST_ALERT_WEBHOOK_URL` is
+   set, the trip also sends exactly one alert POST to that
+   operator-configured URL (a chat/ops webhook or incident tool):
+   `{type, endpointId, endpointUrl, consecutiveFailures,
+   failureThreshold, disabledAt}` — no event payload, no signing
+   secret. With `RELAYPOST_ALERT_WEBHOOK_SECRET` set, the alert is
+   signed with the same timestamped HMAC scheme as deliveries, so the
+   receiver verifies it with the same helper. Continued failures while
+   already disabled do not re-alert; re-enable → trip again alerts
+   again. A failed alert is logged (`endpoint_alert_failed`) and
+   swallowed — alerting never changes a delivery outcome. Verified
+   live 2026-12-20 against a real local HTTP receiver (threshold set
+   to 1 for the check; IDs shortened):
+
+   ```text
+   {"level":"warn","event":"endpoint_auto_disabled","endpointId":"ep_b0dc37b2-…","failureThreshold":1}
+   {"level":"info","event":"endpoint_alert_sent","endpointId":"ep_b0dc37b2-…","statusCode":200}
+   alert body: {"type":"endpoint.auto_disabled","endpointId":"ep_b0dc37b2-…","endpointUrl":"http://127.0.0.1:9/hook","consecutiveFailures":1,"failureThreshold":1,"disabledAt":"2026-12-21T05:54:00.259Z"}
+   alert signature valid: true
+   ```
 
 Delivery is **at-least-once**: if RelayPost crashes after a receiver handled
 a request but before recording the result, the event is sent again.
@@ -321,7 +345,13 @@ default off — run `npm run worker` processes instead),
 `RELAYPOST_WORKER_LEASE_MS` (claim lease length for workers),
 `RELAYPOST_WORKER_ID` (optional fixed worker identity),
 `RELAYPOST_ENDPOINT_FAILURE_THRESHOLD` (consecutive dead-letters that
-auto-disable an endpoint; default 3, 0 = never).
+auto-disable an endpoint; default 3, 0 = never),
+`RELAYPOST_ALERT_WEBHOOK_URL` (operator webhook alerted once when the
+breaker trips; unset = log + metrics only; must be http(s) when set),
+`RELAYPOST_ALERT_WEBHOOK_SECRET` (optional secret that HMAC-signs
+alerts). The alert URL is operator configuration, not a
+user-registered endpoint, so it is deliberately not SSRF-checked — an
+operator may legitimately alert an internal system.
 
 ## Design decisions & tradeoffs
 
@@ -383,10 +413,9 @@ honest bottleneck, and the numbers vary run to run with host load.
 This is a focused, single-host implementation of the delivery core (the
 API and worker tiers are separate processes; several workers can share
 the store). It does
-not include: multi-tenancy, endpoint health dashboards, an outbound
-alert when the circuit breaker trips (the trip is logged as
-`endpoint_auto_disabled` and visible in metrics, but nothing pages
-anyone yet), payload
+not include: multi-tenancy, endpoint health dashboards, alert
+*retries* (a failed alert POST is logged, not re-sent — the trip
+itself stays visible in logs and metrics), payload
 schema validation, or ordering guarantees across events. Events
 published while an endpoint is disabled are stored but not fanned out
 to it — re-enabling does not backfill them. SSRF protection
@@ -401,7 +430,7 @@ npm test           # node:test via tsx
 npm run typecheck
 ```
 
-64 tests cover signature round-trip/tampering/replay-window, backoff
+72 tests cover signature round-trip/tampering/replay-window, backoff
 ceilings/cap/jitter spread, API auth, endpoint validation, subscription
 fan-out, idempotent publish, retry-then-succeed, dead-letter + replay with
 history preserved, network-error attempts, the attempt-log API,
@@ -421,7 +450,11 @@ breaker (consecutive-failure counting with success reset, threshold 0
 never trips, disabled endpoints get no fan-out and no attempts in
 either worker mode, re-enable resets the counter, end-to-end
 auto-disable against a failing receiver, disable/enable API with 404s,
-metrics + Prometheus exposure). Delivery tests run against a
+metrics + Prometheus exposure), and operator alerts (payload carries
+no secret or event data, signing verifiable with the delivery helper,
+non-2xx/network failures returned — never thrown — exactly one alert
+per trip, no alert when unconfigured, and a failing alert receiver
+leaving the delivery outcome untouched). Delivery tests run against a
 real local HTTP receiver, not mocks.
 
 ## Project layout
@@ -438,6 +471,7 @@ src/
   metrics.ts    percentiles + Prometheus exposition
   ssrf.ts       endpoint-URL SSRF guard (registration + delivery re-check)
   loadtest.ts   bounded-concurrency runner + load-run summary math
+  alerts.ts     operator alert webhook for circuit-breaker trips
   app.ts        Fastify HTTP API
   index.ts      API entrypoint (enqueues; worker embedded only if configured)
   worker.ts     standalone worker entrypoint (npm run worker)

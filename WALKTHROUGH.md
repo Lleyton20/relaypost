@@ -111,9 +111,31 @@ claim UPDATE itself re-checks the endpoint is enabled, closing the
 race where an endpoint is disabled between selecting and claiming).
 Disabling is a pause, not a delete — history and pending work survive,
 and `POST /endpoints/:id/enable` resumes with a fresh counter. Honest
-limits: events published while disabled are not backfilled on
-re-enable, and the trip is logged (`endpoint_auto_disabled`) and
-visible in metrics, but no outbound alert is sent yet.
+limit: events published while disabled are not backfilled on re-enable.
+
+**Why does the operator get an alert when the breaker trips?**
+A paused endpoint nobody hears about stays paused while its events
+pile up un-fanned-out — the log line only helps someone already
+watching. So when (and only when) the breaker trips, the worker sends
+one POST to the operator's own webhook (`RELAYPOST_ALERT_WEBHOOK_URL`:
+a chat channel, an incident tool, anything that accepts a webhook).
+The alert names the endpoint, its URL, the failure count, and the
+time — never an event payload and never a signing secret, because the
+operator needs to know *which receiver died*, not what it was being
+sent. With `RELAYPOST_ALERT_WEBHOOK_SECRET` set, the alert is signed
+with the exact same timestamped-HMAC scheme as deliveries, so the
+receiving side reuses the same verification helper. Two deliberate
+choices to be able to defend: the alert is sent exactly once per trip
+(the store reports a trip only on the transition, so continued
+failures while disabled can't spam, and a re-enable → re-trip alerts
+again), and a failed alert never throws — it is logged
+(`endpoint_alert_failed`) and the delivery outcome stands, because an
+alerting outage must not corrupt delivery bookkeeping. The alert URL
+is operator configuration rather than a user-registered endpoint, so
+it is *not* SSRF-checked: pointing alerts at an internal ops system is
+a legitimate operator choice. There are no alert retries — a missed
+alert is the honest remaining gap, and the trip is still in the logs
+and metrics.
 
 **Why Fastify + node:sqlite?**
 Fastify is fast, typed, and small. `node:sqlite` ships with Node 22+, so
@@ -228,7 +250,7 @@ never sets it. The packaging files are covered by automated tests
 Compose wiring) so a careless edit fails CI like a code regression.
 
 **"What did you test, and how?"**
-57 tests: unit tests for signing (tamper, wrong secret, replay window) and
+72 tests: unit tests for signing (tamper, wrong secret, replay window) and
 backoff (ceiling, cap, jitter spread); API tests via Fastify injection
 (auth, validation, fan-out, idempotency, replay conflicts); delivery
 tests against a real local HTTP server that fails on cue — retry-then-
@@ -249,7 +271,16 @@ system breaks is part of engineering it.
 
 ## Numbers you can honestly cite
 
-- 64 automated tests, all passing; CI runs typecheck + tests on push.
+- 72 automated tests, all passing; CI runs typecheck + tests on push.
+  Eight cover operator alerts: the payload carries no secret or event
+  data, a configured secret produces a signature the delivery verifier
+  accepts (and a wrong secret fails), non-2xx and network failures
+  return as results instead of throwing, exactly one alert fires per
+  breaker trip, none fires when no webhook is configured, and a down
+  alert receiver leaves the delivery outcome untouched. The alert path
+  was also verified live against a real local HTTP receiver on
+  2026-12-20: one alert received, signature valid, `endpoint_alert_sent`
+  logged.
   Five of them cover the distributed worker: no double-claim, expired
   leases reclaimable, heartbeat renewal, concurrent workers splitting
   jobs with no overlap, and dead-letter + replay under a claiming worker.

@@ -29,6 +29,32 @@ export interface Config {
    * re-enables it. 0 disables the breaker (never auto-disable).
    */
   endpointFailureThreshold: number;
+  /**
+   * Operator alert webhook: when the circuit breaker auto-disables an
+   * endpoint, one signed POST is sent here (e.g. a chat/ops webhook or
+   * an incident tool). Null = no alerting, log + metrics only. This URL
+   * is operator configuration, never a user-registered endpoint, so it
+   * is not SSRF-checked — the operator chooses where their own alerts
+   * go, including an internal system.
+   */
+  alertWebhookUrl: string | null;
+  /** Optional secret used to HMAC-sign alerts (same scheme as deliveries). */
+  alertWebhookSecret: string | null;
+}
+
+function urlFromEnv(name: string): string | null {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error(`Environment variable ${name} must be a valid http(s) URL`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Environment variable ${name} must be a valid http(s) URL`);
+  }
+  return raw;
 }
 
 function boolFromEnv(name: string, fallback: boolean): boolean {
@@ -77,6 +103,8 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
       "RELAYPOST_ENDPOINT_FAILURE_THRESHOLD",
       3,
     ),
+    alertWebhookUrl: urlFromEnv("RELAYPOST_ALERT_WEBHOOK_URL"),
+    alertWebhookSecret: process.env.RELAYPOST_ALERT_WEBHOOK_SECRET || null,
     ...overrides,
   };
 }

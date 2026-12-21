@@ -4,6 +4,11 @@ import type { Config } from "./config.js";
 import { silentLogger, type Logger } from "./logger.js";
 import { backoffDelayMs } from "./backoff.js";
 import { signPayload } from "./signing.js";
+import {
+  buildEndpointDisabledAlert,
+  sendEndpointDisabledAlert,
+  type AlertFetchFn,
+} from "./alerts.js";
 import { validateEndpointUrl, type ResolveFn } from "./ssrf.js";
 import type { Delivery, Store } from "./store.js";
 
@@ -16,6 +21,9 @@ export interface DelivererOptions {
   log?: Logger;
   /** DNS resolver override (tests); defaults to real DNS lookups. */
   resolveFn?: ResolveFn;
+  /** Fetch override for alert webhooks only (tests); delivery fetches
+   *  keep using `fetchFn`, so the two receivers stay distinguishable. */
+  alertFetchFn?: AlertFetchFn;
   /**
    * Distributed mode: claim deliveries from the shared store with a
    * lease instead of scanning due rows, so any number of worker
@@ -53,6 +61,7 @@ export class Deliverer {
   private readonly now: () => number;
   private readonly log: Logger;
   private readonly resolveFn?: ResolveFn;
+  private readonly alertFetchFn?: AlertFetchFn;
   private readonly distributed: boolean;
   /** This worker's claim identity (distributed mode only). */
   readonly workerId: string;
@@ -68,6 +77,7 @@ export class Deliverer {
     this.now = options.now ?? Date.now;
     this.log = options.log ?? silentLogger;
     this.resolveFn = options.resolveFn;
+    this.alertFetchFn = options.alertFetchFn;
     this.distributed = options.distributed ?? false;
     this.workerId =
       options.workerId ??
@@ -276,6 +286,7 @@ export class Deliverer {
           endpointId: endpoint.id,
           failureThreshold: this.config.endpointFailureThreshold,
         });
+        await this.notifyEndpointDisabled(endpoint.id);
       }
       this.log("warn", "delivery_dead_lettered", {
         eventId: event.id,
@@ -306,6 +317,47 @@ export class Deliverer {
         delayMs: delay,
         statusCode,
         error,
+      });
+    }
+  }
+
+  /**
+   * Tell the operator their endpoint was just auto-disabled, if an
+   * alert webhook is configured. Runs only on the trip itself (the
+   * store returns `autoDisabled` exactly once), so re-enabling and
+   * tripping again alerts again, but continued failures while already
+   * disabled do not spam. A failed alert is logged and swallowed —
+   * alerting must never change a delivery outcome.
+   */
+  private async notifyEndpointDisabled(endpointId: string): Promise<void> {
+    const url = this.config.alertWebhookUrl;
+    if (!url) return;
+    const endpoint = this.store.getEndpoint(endpointId);
+    if (!endpoint) return;
+    const result = await sendEndpointDisabledAlert(
+      buildEndpointDisabledAlert(
+        endpoint,
+        this.config.endpointFailureThreshold,
+        endpoint.disabledAt ?? this.now(),
+      ),
+      {
+        url,
+        secret: this.config.alertWebhookSecret,
+        fetchFn: this.alertFetchFn,
+        now: this.now,
+        timeoutMs: this.config.deliveryTimeoutMs,
+      },
+    );
+    if (result.delivered) {
+      this.log("info", "endpoint_alert_sent", {
+        endpointId,
+        statusCode: result.statusCode,
+      });
+    } else {
+      this.log("warn", "endpoint_alert_failed", {
+        endpointId,
+        statusCode: result.statusCode,
+        error: result.error,
       });
     }
   }

@@ -38,7 +38,9 @@ are no native dependencies). Requires Node 22+.
 - **Operator alerts** — when the breaker trips, one signed alert POST
   goes to the operator's own webhook (`RELAYPOST_ALERT_WEBHOOK_URL`),
   carrying only which endpoint died and when — never an event payload
-  or a secret; a failed alert is logged and never changes a delivery
+  or a secret; transient alert failures (network, 429, 5xx) retry with
+  jittered backoff up to a bounded budget, and a failed alert is logged
+  and never changes a delivery outcome
 - **Docker-ready** — a pinned Node 22 image (non-root user, `/health`
   healthcheck, SQLite on a named volume) plus a Compose stack that runs
   RelayPost and the demo receiver with one command
@@ -88,7 +90,7 @@ one structured JSON log line, and `/metrics` summarizes the run.
 npm install
 npm run demo     # self-contained: boots RelayPost + a flaky receiver,
                  # publishes an event, retries until it lands
-npm test         # 72 tests
+npm test         # 80 tests
 npm start        # API only (enqueues) — plus, in a second terminal:
 npm run worker   # worker process that claims and delivers jobs
 ```
@@ -205,9 +207,17 @@ flowchart LR
    signed with the same timestamped HMAC scheme as deliveries, so the
    receiver verifies it with the same helper. Continued failures while
    already disabled do not re-alert; re-enable → trip again alerts
-   again. A failed alert is logged (`endpoint_alert_failed`) and
-   swallowed — alerting never changes a delivery outcome. Verified
-   live 2026-12-20 against a real local HTTP receiver (threshold set
+   again. Since 2026-12-28 the alert itself retries transient failures
+   — network errors, 429, and 5xx — with the same jittered exponential
+   backoff as deliveries, up to `RELAYPOST_ALERT_MAX_ATTEMPTS` total
+   POSTs (default 3; `RELAYPOST_ALERT_BACKOFF_BASE_MS` /
+   `RELAYPOST_ALERT_BACKOFF_CAP_MS` tune the wait). A receiver that
+   actively rejects the alert (any other 4xx) is not re-sent to:
+   waiting would not change its answer. Each retry is logged
+   (`endpoint_alert_retry_scheduled`) and the final log line carries
+   the real attempt count. An alert that still fails is logged
+   (`endpoint_alert_failed`) and swallowed — alerting never changes a
+   delivery outcome. Verified live 2026-12-20 against a real local HTTP receiver (threshold set
    to 1 for the check; IDs shortened):
 
    ```text
@@ -215,6 +225,15 @@ flowchart LR
    {"level":"info","event":"endpoint_alert_sent","endpointId":"ep_b0dc37b2-…","statusCode":200}
    alert body: {"type":"endpoint.auto_disabled","endpointId":"ep_b0dc37b2-…","endpointUrl":"http://127.0.0.1:9/hook","consecutiveFailures":1,"failureThreshold":1,"disabledAt":"2026-12-21T05:54:00.259Z"}
    alert signature valid: true
+   ```
+
+   The retry path was verified live 2026-12-28 the same way, with the
+   alert receiver answering 500 to the first POST and 200 to the retry:
+
+   ```text
+   {"event":"endpoint_alert_retry_scheduled","endpointId":"ep_a7aff65f-…","attempt":1,"nextAttempt":2,"delayMs":2,"statusCode":500,"error":"alert receiver answered HTTP 500"}
+   {"event":"endpoint_alert_sent","endpointId":"ep_a7aff65f-…","statusCode":200,"attempts":2}
+   alert POSTs received: 2, alert signature valid: true, delivery still dead-lettered
    ```
 
 Delivery is **at-least-once**: if RelayPost crashes after a receiver handled
@@ -349,7 +368,10 @@ auto-disable an endpoint; default 3, 0 = never),
 `RELAYPOST_ALERT_WEBHOOK_URL` (operator webhook alerted once when the
 breaker trips; unset = log + metrics only; must be http(s) when set),
 `RELAYPOST_ALERT_WEBHOOK_SECRET` (optional secret that HMAC-signs
-alerts). The alert URL is operator configuration, not a
+alerts), `RELAYPOST_ALERT_MAX_ATTEMPTS` (total alert POSTs including
+the first try; default 3, 1 = no retries), and
+`RELAYPOST_ALERT_BACKOFF_BASE_MS` / `RELAYPOST_ALERT_BACKOFF_CAP_MS`
+(alert-retry backoff; defaults 1000 / 30000). The alert URL is operator configuration, not a
 user-registered endpoint, so it is deliberately not SSRF-checked — an
 operator may legitimately alert an internal system.
 
@@ -413,10 +435,11 @@ honest bottleneck, and the numbers vary run to run with host load.
 This is a focused, single-host implementation of the delivery core (the
 API and worker tiers are separate processes; several workers can share
 the store). It does
-not include: multi-tenancy, endpoint health dashboards, alert
-*retries* (a failed alert POST is logged, not re-sent — the trip
-itself stays visible in logs and metrics), payload
-schema validation, or ordering guarantees across events. Events
+not include: multi-tenancy, endpoint health dashboards, payload
+schema validation, or ordering guarantees across events. Alert
+retries are bounded and in-process: if the process exits while an
+alert is backing off, that alert is lost — the trip itself stays
+visible in logs and metrics, but there is no durable alert outbox. Events
 published while an endpoint is disabled are stored but not fanned out
 to it — re-enabling does not backfill them. SSRF protection
 is included (see above) with one named residual risk: validated-address
@@ -430,7 +453,7 @@ npm test           # node:test via tsx
 npm run typecheck
 ```
 
-72 tests cover signature round-trip/tampering/replay-window, backoff
+80 tests cover signature round-trip/tampering/replay-window, backoff
 ceilings/cap/jitter spread, API auth, endpoint validation, subscription
 fan-out, idempotent publish, retry-then-succeed, dead-letter + replay with
 history preserved, network-error attempts, the attempt-log API,
@@ -454,7 +477,11 @@ metrics + Prometheus exposure), and operator alerts (payload carries
 no secret or event data, signing verifiable with the delivery helper,
 non-2xx/network failures returned — never thrown — exactly one alert
 per trip, no alert when unconfigured, and a failing alert receiver
-leaving the delivery outcome untouched). Delivery tests run against a
+leaving the delivery outcome untouched), and alert retries (only
+network/429/5xx retry, a 400 is sent exactly once, backoff delays are
+the hand-computed jittered values, an exhausted budget returns the
+real attempt count, and a deliverer-level retry that lands on the
+second POST). Delivery tests run against a
 real local HTTP receiver, not mocks.
 
 ## Project layout

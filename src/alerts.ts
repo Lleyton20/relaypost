@@ -1,3 +1,4 @@
+import { backoffDelayMs } from "./backoff.js";
 import { signPayload } from "./signing.js";
 import type { Endpoint } from "./store.js";
 
@@ -24,6 +25,8 @@ export interface AlertResult {
   delivered: boolean;
   statusCode: number | null;
   error: string | null;
+  /** How many POSTs were made (1 for a single send, more with retries). */
+  attempts: number;
 }
 
 export interface SendAlertOptions {
@@ -90,12 +93,81 @@ export async function sendEndpointDisabledAlert(
       delivered,
       statusCode: response.status,
       error: delivered ? null : `alert receiver answered HTTP ${response.status}`,
+      attempts: 1,
     };
   } catch (err) {
     return {
       delivered: false,
       statusCode: null,
       error: err instanceof Error ? err.message : String(err),
+      attempts: 1,
     };
   }
+}
+
+export interface SendAlertWithRetriesOptions extends SendAlertOptions {
+  /** Total POST budget, including the first try (default 3; 1 = no retries). */
+  maxAttempts?: number;
+  backoffBaseMs?: number;
+  backoffCapMs?: number;
+  random?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  /** Called before each retry wait, so the caller can log the schedule. */
+  onRetry?: (info: {
+    failedAttempt: number;
+    nextAttempt: number;
+    delayMs: number;
+    statusCode: number | null;
+    error: string | null;
+  }) => void;
+}
+
+/**
+ * A failure is worth retrying only when waiting could change the answer:
+ * a network error (no status at all), a 429 (the receiver asked us to
+ * slow down), or a 5xx (the receiver is struggling). Any other non-2xx
+ * (400/401/404…) means the receiver actively rejected this alert —
+ * re-sending the identical POST would just repeat the rejection.
+ */
+export function isRetryableAlertFailure(result: AlertResult): boolean {
+  if (result.delivered) return false;
+  return result.statusCode === null || result.statusCode === 429 || result.statusCode >= 500;
+}
+
+const realSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Send one alert with bounded retries on transient failures, using the
+ * same jittered exponential backoff as deliveries. Still never throws:
+ * the final result (with the real attempt count) comes back for the
+ * caller to log, so a dead alert receiver can never change a delivery
+ * outcome — it can only delay the alert by the bounded backoff budget.
+ */
+export async function sendEndpointDisabledAlertWithRetries(
+  alert: EndpointDisabledAlert,
+  options: SendAlertWithRetriesOptions,
+): Promise<AlertResult> {
+  const maxAttempts = options.maxAttempts ?? 3;
+  if (!Number.isInteger(maxAttempts) || maxAttempts < 1) {
+    throw new Error("maxAttempts must be a positive integer");
+  }
+  const baseMs = options.backoffBaseMs ?? 1000;
+  const capMs = options.backoffCapMs ?? 30_000;
+  const sleep = options.sleep ?? realSleep;
+  let result = await sendEndpointDisabledAlert(alert, options);
+  for (let attempt = 1; attempt < maxAttempts; attempt++) {
+    if (!isRetryableAlertFailure(result)) break;
+    const delayMs = backoffDelayMs(attempt, baseMs, capMs, options.random ?? Math.random);
+    options.onRetry?.({
+      failedAttempt: attempt,
+      nextAttempt: attempt + 1,
+      delayMs,
+      statusCode: result.statusCode,
+      error: result.error,
+    });
+    await sleep(delayMs);
+    const next = await sendEndpointDisabledAlert(alert, options);
+    result = { ...next, attempts: attempt + 1 };
+  }
+  return result;
 }

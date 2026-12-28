@@ -40,6 +40,15 @@ export interface Config {
   alertWebhookUrl: string | null;
   /** Optional secret used to HMAC-sign alerts (same scheme as deliveries). */
   alertWebhookSecret: string | null;
+  /**
+   * Alert retry budget: total POST attempts for one alert (default 3).
+   * Only transient failures retry (network error, 429, 5xx); a receiver
+   * that actively rejects the alert (other 4xx) is not re-sent to.
+   */
+  alertMaxAttempts: number;
+  /** Backoff base/cap for alert retries, same jittered scheme as deliveries. */
+  alertBackoffBaseMs: number;
+  alertBackoffCapMs: number;
 }
 
 function urlFromEnv(name: string): string | null {
@@ -105,6 +114,9 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     ),
     alertWebhookUrl: urlFromEnv("RELAYPOST_ALERT_WEBHOOK_URL"),
     alertWebhookSecret: process.env.RELAYPOST_ALERT_WEBHOOK_SECRET || null,
+    alertMaxAttempts: intFromEnv("RELAYPOST_ALERT_MAX_ATTEMPTS", 3),
+    alertBackoffBaseMs: intFromEnv("RELAYPOST_ALERT_BACKOFF_BASE_MS", 1000),
+    alertBackoffCapMs: intFromEnv("RELAYPOST_ALERT_BACKOFF_CAP_MS", 30_000),
     ...overrides,
   };
 }

@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   buildEndpointDisabledAlert,
+  isRetryableAlertFailure,
   sendEndpointDisabledAlert,
+  sendEndpointDisabledAlertWithRetries,
   type AlertFetchFn,
 } from "../src/alerts.js";
 import { loadConfig } from "../src/config.js";
@@ -121,6 +123,180 @@ test("send never throws: non-2xx and network errors come back as results", async
   assert.equal(netResult.delivered, false);
   assert.equal(netResult.statusCode, null);
   assert.match(netResult.error ?? "", /connection refused/);
+});
+
+/** A fetch stand-in that answers with each status in turn (last repeats). */
+function sequenceFetch(statuses: number[]): { fetchFn: AlertFetchFn; calls: CapturedCall[] } {
+  const calls: CapturedCall[] = [];
+  let i = 0;
+  const fetchFn = (async (url: string | URL, init?: RequestInit) => {
+    calls.push({ url: String(url), init: init ?? {} });
+    const status = statuses[Math.min(i++, statuses.length - 1)] ?? 200;
+    return status === 204 ? new Response(null, { status }) : new Response("", { status });
+  }) as AlertFetchFn;
+  return { fetchFn, calls };
+}
+
+function recordingSleep(): { sleep: (ms: number) => Promise<void>; delays: number[] } {
+  const delays: number[] = [];
+  return {
+    delays,
+    sleep: async (ms: number) => {
+      delays.push(ms);
+    },
+  };
+}
+
+test("single send reports attempts: 1", async () => {
+  const { fetchFn } = capturingFetch();
+  const result = await sendEndpointDisabledAlert(sampleAlert(), { url: ALERT_URL, fetchFn });
+  assert.equal(result.attempts, 1);
+});
+
+test("retry classification: network, 429 and 5xx retry; other 4xx and success do not", () => {
+  const base = { delivered: false, error: "x", attempts: 1 };
+  assert.equal(isRetryableAlertFailure({ ...base, statusCode: null }), true);
+  assert.equal(isRetryableAlertFailure({ ...base, statusCode: 429 }), true);
+  assert.equal(isRetryableAlertFailure({ ...base, statusCode: 500 }), true);
+  assert.equal(isRetryableAlertFailure({ ...base, statusCode: 503 }), true);
+  assert.equal(isRetryableAlertFailure({ ...base, statusCode: 400 }), false);
+  assert.equal(isRetryableAlertFailure({ ...base, statusCode: 401 }), false);
+  assert.equal(isRetryableAlertFailure({ ...base, statusCode: 404 }), false);
+  assert.equal(
+    isRetryableAlertFailure({ delivered: true, statusCode: 200, error: null, attempts: 1 }),
+    false,
+  );
+});
+
+test("retries: 500, 500, then 200 delivers on the third attempt with jittered backoff", async () => {
+  const { fetchFn, calls } = sequenceFetch([500, 500, 200]);
+  const { sleep, delays } = recordingSleep();
+  const retries: number[] = [];
+  const result = await sendEndpointDisabledAlertWithRetries(sampleAlert(), {
+    url: ALERT_URL,
+    fetchFn,
+    sleep,
+    maxAttempts: 3,
+    backoffBaseMs: 100,
+    backoffCapMs: 10_000,
+    random: () => 0.5,
+    onRetry: (info) => retries.push(info.nextAttempt),
+  });
+  assert.equal(result.delivered, true);
+  assert.equal(result.statusCode, 200);
+  assert.equal(result.attempts, 3);
+  assert.equal(calls.length, 3);
+  // backoffDelayMs: attempt 1 → floor(0.5 * 100) = 50; attempt 2 → floor(0.5 * 200) = 100.
+  assert.deepEqual(delays, [50, 100]);
+  assert.deepEqual(retries, [2, 3]);
+});
+
+test("retries: a 400 rejection is not re-sent", async () => {
+  const { fetchFn, calls } = sequenceFetch([400, 200]);
+  const { sleep, delays } = recordingSleep();
+  const result = await sendEndpointDisabledAlertWithRetries(sampleAlert(), {
+    url: ALERT_URL,
+    fetchFn,
+    sleep,
+    maxAttempts: 3,
+  });
+  assert.equal(result.delivered, false);
+  assert.equal(result.statusCode, 400);
+  assert.equal(result.attempts, 1);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(delays, []);
+});
+
+test("retries: exhausted budget returns the last failure with the real attempt count", async () => {
+  const failingFetch = (async () => {
+    throw new Error("alert receiver down");
+  }) as AlertFetchFn;
+  const { sleep, delays } = recordingSleep();
+  const result = await sendEndpointDisabledAlertWithRetries(sampleAlert(), {
+    url: ALERT_URL,
+    fetchFn: failingFetch,
+    sleep,
+    maxAttempts: 3,
+    backoffBaseMs: 10,
+    backoffCapMs: 100,
+    random: () => 0,
+  });
+  assert.equal(result.delivered, false);
+  assert.equal(result.statusCode, null);
+  assert.equal(result.attempts, 3);
+  assert.deepEqual(delays, [0, 0]);
+});
+
+test("retries: maxAttempts 1 means a single POST, and an invalid budget is refused", async () => {
+  const { fetchFn, calls } = sequenceFetch([500, 200]);
+  const { sleep } = recordingSleep();
+  const result = await sendEndpointDisabledAlertWithRetries(sampleAlert(), {
+    url: ALERT_URL,
+    fetchFn,
+    sleep,
+    maxAttempts: 1,
+  });
+  assert.equal(result.delivered, false);
+  assert.equal(result.attempts, 1);
+  assert.equal(calls.length, 1);
+  await assert.rejects(
+    sendEndpointDisabledAlertWithRetries(sampleAlert(), {
+      url: ALERT_URL,
+      fetchFn,
+      sleep,
+      maxAttempts: 0,
+    }),
+    /maxAttempts/,
+  );
+});
+
+test("config: alert retry settings default to 3 attempts and parse env overrides", () => {
+  const names = [
+    "RELAYPOST_ALERT_MAX_ATTEMPTS",
+    "RELAYPOST_ALERT_BACKOFF_BASE_MS",
+    "RELAYPOST_ALERT_BACKOFF_CAP_MS",
+  ] as const;
+  const saved = names.map((n) => process.env[n]);
+  try {
+    for (const n of names) delete process.env[n];
+    const defaults = loadConfig();
+    assert.equal(defaults.alertMaxAttempts, 3);
+    assert.equal(defaults.alertBackoffBaseMs, 1000);
+    assert.equal(defaults.alertBackoffCapMs, 30_000);
+    process.env.RELAYPOST_ALERT_MAX_ATTEMPTS = "5";
+    assert.equal(loadConfig().alertMaxAttempts, 5);
+    process.env.RELAYPOST_ALERT_MAX_ATTEMPTS = "0";
+    assert.throws(() => loadConfig(), /RELAYPOST_ALERT_MAX_ATTEMPTS/);
+  } finally {
+    names.forEach((n, i) => {
+      if (saved[i] === undefined) delete process.env[n];
+      else process.env[n] = saved[i];
+    });
+  }
+});
+
+test("deliverer retries a transient alert failure and still dead-letters the delivery", async () => {
+  const { fetchFn, calls } = sequenceFetch([500, 200]);
+  const { sleep, delays } = recordingSleep();
+  const rig = makeTestRig(
+    {
+      maxAttempts: 1,
+      endpointFailureThreshold: 1,
+      alertWebhookUrl: ALERT_URL,
+      alertMaxAttempts: 3,
+      alertBackoffBaseMs: 10,
+      alertBackoffCapMs: 100,
+    },
+    { alertFetchFn: fetchFn, alertSleep: sleep },
+  );
+  const ep = rig.store.createEndpoint("http://127.0.0.1:9/hook", ["*"]);
+  rig.store.publishEvent("order.created", { n: 1 }, null);
+  const attempted = await rig.deliverer.processDue();
+  assert.equal(attempted, 1);
+  assert.equal(rig.store.getEndpoint(ep.id)?.disabled, true);
+  assert.equal(rig.store.listDeliveries("dead").length, 1);
+  assert.equal(calls.length, 2, "one failed alert POST plus one successful retry");
+  assert.equal(delays.length, 1);
 });
 
 test("config: alert URL must be http(s) when set, and defaults to null", () => {

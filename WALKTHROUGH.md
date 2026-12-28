@@ -133,9 +133,24 @@ again), and a failed alert never throws — it is logged
 alerting outage must not corrupt delivery bookkeeping. The alert URL
 is operator configuration rather than a user-registered endpoint, so
 it is *not* SSRF-checked: pointing alerts at an internal ops system is
-a legitimate operator choice. There are no alert retries — a missed
-alert is the honest remaining gap, and the trip is still in the logs
-and metrics.
+a legitimate operator choice.
+
+**Why do alerts retry some failures but not others?** (added 2026-12-28)
+The first version sent the alert exactly once, so an ops receiver that
+was briefly down missed the one message that mattered. Now the alert
+retries — but only the failures waiting can fix: a network error (no
+answer at all), a 429 (the receiver asked for a pause), or a 5xx (the
+receiver is struggling). Any other 4xx means the receiver actively
+rejected this alert — wrong secret, bad payload, gone URL — and
+re-sending the identical POST would only repeat the rejection, so it
+is sent exactly once. Retries use the same jittered exponential
+backoff as deliveries (`backoffDelayMs`), bounded by
+`RELAYPOST_ALERT_MAX_ATTEMPTS` total POSTs (default 3), each retry is
+logged (`endpoint_alert_retry_scheduled`), and the final log line
+carries the real attempt count. Honest limit: the retries are
+in-process — if the worker exits mid-backoff the alert is lost; there
+is no durable alert outbox, and the trip still survives in logs and
+metrics.
 
 **Why Fastify + node:sqlite?**
 Fastify is fast, typed, and small. `node:sqlite` ships with Node 22+, so
@@ -250,7 +265,7 @@ never sets it. The packaging files are covered by automated tests
 Compose wiring) so a careless edit fails CI like a code regression.
 
 **"What did you test, and how?"**
-72 tests: unit tests for signing (tamper, wrong secret, replay window) and
+80 tests: unit tests for signing (tamper, wrong secret, replay window) and
 backoff (ceiling, cap, jitter spread); API tests via Fastify injection
 (auth, validation, fan-out, idempotency, replay conflicts); delivery
 tests against a real local HTTP server that fails on cue — retry-then-
@@ -271,16 +286,23 @@ system breaks is part of engineering it.
 
 ## Numbers you can honestly cite
 
-- 72 automated tests, all passing; CI runs typecheck + tests on push.
-  Eight cover operator alerts: the payload carries no secret or event
+- 80 automated tests, all passing; CI runs typecheck + tests on push.
+  Sixteen cover operator alerts: the payload carries no secret or event
   data, a configured secret produces a signature the delivery verifier
   accepts (and a wrong secret fails), non-2xx and network failures
   return as results instead of throwing, exactly one alert fires per
   breaker trip, none fires when no webhook is configured, and a down
-  alert receiver leaves the delivery outcome untouched. The alert path
-  was also verified live against a real local HTTP receiver on
-  2026-12-20: one alert received, signature valid, `endpoint_alert_sent`
-  logged.
+  alert receiver leaves the delivery outcome untouched. Eight of them
+  cover alert retries: only network/429/5xx failures retry (a 400 is
+  sent exactly once), the backoff waits are the hand-computed jittered
+  values (50ms then 100ms at random = 0.5 over a 100ms base), an
+  exhausted budget returns the real attempt count, and a deliverer
+  whose first alert POST gets a 500 lands the retry and still
+  dead-letters the delivery. The alert path was also verified live
+  against a real local HTTP receiver on 2026-12-20 (one alert,
+  signature valid, `endpoint_alert_sent` logged) and the retry path
+  live on 2026-12-28 (receiver 500 → retry 200, 2 POSTs received,
+  signature valid, `attempts: 2` in the sent log line).
   Five of them cover the distributed worker: no double-claim, expired
   leases reclaimable, heartbeat renewal, concurrent workers splitting
   jobs with no overlap, and dead-letter + replay under a claiming worker.

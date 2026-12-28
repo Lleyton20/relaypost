@@ -6,7 +6,7 @@ import { backoffDelayMs } from "./backoff.js";
 import { signPayload } from "./signing.js";
 import {
   buildEndpointDisabledAlert,
-  sendEndpointDisabledAlert,
+  sendEndpointDisabledAlertWithRetries,
   type AlertFetchFn,
 } from "./alerts.js";
 import { validateEndpointUrl, type ResolveFn } from "./ssrf.js";
@@ -24,6 +24,8 @@ export interface DelivererOptions {
   /** Fetch override for alert webhooks only (tests); delivery fetches
    *  keep using `fetchFn`, so the two receivers stay distinguishable. */
   alertFetchFn?: AlertFetchFn;
+  /** Sleep override for alert-retry backoff (tests); defaults to real timers. */
+  alertSleep?: (ms: number) => Promise<void>;
   /**
    * Distributed mode: claim deliveries from the shared store with a
    * lease instead of scanning due rows, so any number of worker
@@ -62,6 +64,7 @@ export class Deliverer {
   private readonly log: Logger;
   private readonly resolveFn?: ResolveFn;
   private readonly alertFetchFn?: AlertFetchFn;
+  private readonly alertSleep?: (ms: number) => Promise<void>;
   private readonly distributed: boolean;
   /** This worker's claim identity (distributed mode only). */
   readonly workerId: string;
@@ -78,6 +81,7 @@ export class Deliverer {
     this.log = options.log ?? silentLogger;
     this.resolveFn = options.resolveFn;
     this.alertFetchFn = options.alertFetchFn;
+    this.alertSleep = options.alertSleep;
     this.distributed = options.distributed ?? false;
     this.workerId =
       options.workerId ??
@@ -326,15 +330,18 @@ export class Deliverer {
    * alert webhook is configured. Runs only on the trip itself (the
    * store returns `autoDisabled` exactly once), so re-enabling and
    * tripping again alerts again, but continued failures while already
-   * disabled do not spam. A failed alert is logged and swallowed —
-   * alerting must never change a delivery outcome.
+   * disabled do not spam. The alert itself retries transient failures
+   * (network error, 429, 5xx) with jittered backoff up to
+   * `alertMaxAttempts` total POSTs; a receiver that actively rejects it
+   * (other 4xx) is not re-sent to. An alert that still fails is logged
+   * and swallowed — alerting must never change a delivery outcome.
    */
   private async notifyEndpointDisabled(endpointId: string): Promise<void> {
     const url = this.config.alertWebhookUrl;
     if (!url) return;
     const endpoint = this.store.getEndpoint(endpointId);
     if (!endpoint) return;
-    const result = await sendEndpointDisabledAlert(
+    const result = await sendEndpointDisabledAlertWithRetries(
       buildEndpointDisabledAlert(
         endpoint,
         this.config.endpointFailureThreshold,
@@ -346,18 +353,34 @@ export class Deliverer {
         fetchFn: this.alertFetchFn,
         now: this.now,
         timeoutMs: this.config.deliveryTimeoutMs,
+        maxAttempts: this.config.alertMaxAttempts,
+        backoffBaseMs: this.config.alertBackoffBaseMs,
+        backoffCapMs: this.config.alertBackoffCapMs,
+        random: this.random,
+        sleep: this.alertSleep,
+        onRetry: (info) =>
+          this.log("info", "endpoint_alert_retry_scheduled", {
+            endpointId,
+            attempt: info.failedAttempt,
+            nextAttempt: info.nextAttempt,
+            delayMs: info.delayMs,
+            statusCode: info.statusCode,
+            error: info.error,
+          }),
       },
     );
     if (result.delivered) {
       this.log("info", "endpoint_alert_sent", {
         endpointId,
         statusCode: result.statusCode,
+        attempts: result.attempts,
       });
     } else {
       this.log("warn", "endpoint_alert_failed", {
         endpointId,
         statusCode: result.statusCode,
         error: result.error,
+        attempts: result.attempts,
       });
     }
   }

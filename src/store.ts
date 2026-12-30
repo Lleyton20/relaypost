@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { EndpointDisabledAlert } from "./alerts.js";
 import type { Db } from "./db.js";
 import { summarizeLatencies, type EndpointMetrics, type MetricsSnapshot } from "./metrics.js";
 import { generateSecret } from "./signing.js";
@@ -52,7 +53,38 @@ export interface DeliveryAttempt {
   attemptedAt: number;
 }
 
+export type AlertOutboxStatus = "pending" | "sent" | "dead";
+
+export interface AlertOutboxRecord {
+  id: string;
+  endpointId: string;
+  alert: EndpointDisabledAlert;
+  status: AlertOutboxStatus;
+  /** POSTs made so far, cumulative across every process that tried. */
+  attempts: number;
+  nextAttemptAt: number;
+  lastStatusCode: number | null;
+  lastError: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
 type Row = Record<string, unknown>;
+
+function toAlertOutbox(row: Row): AlertOutboxRecord {
+  return {
+    id: String(row.id),
+    endpointId: String(row.endpoint_id),
+    alert: JSON.parse(String(row.payload)) as EndpointDisabledAlert,
+    status: String(row.status) as AlertOutboxStatus,
+    attempts: Number(row.attempts),
+    nextAttemptAt: Number(row.next_attempt_at),
+    lastStatusCode: row.last_status_code === null ? null : Number(row.last_status_code),
+    lastError: row.last_error === null ? null : String(row.last_error),
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+  };
+}
 
 function toEndpoint(row: Row): Endpoint {
   return {
@@ -537,6 +569,99 @@ export class Store {
       latency: summarizeLatencies(latencies),
       perEndpoint,
     };
+  }
+
+  // --- alert outbox --------------------------------------------------------
+  /**
+   * Persist a circuit-breaker alert BEFORE any POST is attempted, so a
+   * worker that exits after the breaker trips — mid-send or mid-backoff —
+   * does not lose the alert: the row stays `pending` and any worker's
+   * next tick drains it (see Deliverer.processDueAlerts). The attempt
+   * budget (`attempts`) is cumulative across processes, so a resumed
+   * alert spends only the POSTs it has left.
+   */
+  enqueueAlert(alert: EndpointDisabledAlert, now: number): AlertOutboxRecord {
+    const record: AlertOutboxRecord = {
+      id: `alrt_${randomUUID()}`,
+      endpointId: alert.endpointId,
+      alert,
+      status: "pending",
+      attempts: 0,
+      nextAttemptAt: now,
+      lastStatusCode: null,
+      lastError: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO alert_outbox (id, endpoint_id, payload, status, attempts, next_attempt_at, created_at, updated_at)
+         VALUES (?, ?, ?, 'pending', 0, ?, ?, ?)`,
+      )
+      .run(record.id, record.endpointId, JSON.stringify(alert), now, now, now);
+    return record;
+  }
+
+  getAlert(id: string): AlertOutboxRecord | null {
+    const row = this.db.prepare("SELECT * FROM alert_outbox WHERE id = ?").get(id) as
+      | Row
+      | undefined;
+    return row ? toAlertOutbox(row) : null;
+  }
+
+  listAlerts(status?: AlertOutboxStatus): AlertOutboxRecord[] {
+    const rows = (
+      status
+        ? this.db
+            .prepare("SELECT * FROM alert_outbox WHERE status = ? ORDER BY created_at")
+            .all(status)
+        : this.db.prepare("SELECT * FROM alert_outbox ORDER BY created_at").all()
+    ) as Row[];
+    return rows.map(toAlertOutbox);
+  }
+
+  /** Pending alerts whose next attempt is due — the resume queue. */
+  dueAlerts(now: number, limit = 50): AlertOutboxRecord[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT * FROM alert_outbox
+           WHERE status = 'pending' AND next_attempt_at <= ?
+           ORDER BY next_attempt_at LIMIT ?`,
+        )
+        .all(now, limit) as Row[]
+    ).map(toAlertOutbox);
+  }
+
+  /** Record the outcome of one (or a counted batch of) alert POST(s). */
+  recordAlertOutcome(
+    id: string,
+    patch: {
+      status: AlertOutboxStatus;
+      attempts: number;
+      nextAttemptAt: number;
+      lastStatusCode: number | null;
+      lastError: string | null;
+    },
+    now: number,
+  ): AlertOutboxRecord | null {
+    this.db
+      .prepare(
+        `UPDATE alert_outbox
+         SET status = ?, attempts = ?, next_attempt_at = ?,
+             last_status_code = ?, last_error = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.status,
+        patch.attempts,
+        patch.nextAttemptAt,
+        patch.lastStatusCode,
+        patch.lastError,
+        now,
+        id,
+      );
+    return this.getAlert(id);
   }
 
   /** Reset a dead delivery so the worker picks it up again immediately. */

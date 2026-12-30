@@ -147,10 +147,29 @@ is sent exactly once. Retries use the same jittered exponential
 backoff as deliveries (`backoffDelayMs`), bounded by
 `RELAYPOST_ALERT_MAX_ATTEMPTS` total POSTs (default 3), each retry is
 logged (`endpoint_alert_retry_scheduled`), and the final log line
-carries the real attempt count. Honest limit: the retries are
-in-process — if the worker exits mid-backoff the alert is lost; there
-is no durable alert outbox, and the trip still survives in logs and
-metrics.
+carries the real attempt count.
+
+**Why is the alert written to an outbox before it is sent?** (added 2026-12-29)
+The retry version above had a hole: the retries lived in one process's
+memory, so a worker that exited mid-backoff lost the one alert that
+mattered — and "the worker crashed" is exactly when you want the
+alert. Now the trip writes a row to an `alert_outbox` table *first*
+(status, payload, POSTs made, next-attempt time), and sending is
+draining that row. The worker that tripped drains it immediately,
+writing each retry's schedule into the row before it waits; every
+worker tick also drains due pending rows, so any later process
+resumes an alert an earlier one left behind and spends only the POST
+budget it has left — `RELAYPOST_ALERT_MAX_ATTEMPTS` counts across
+processes, not per process. The row ends `sent` or `dead` (actively
+rejected, or budget spent) and is never sent again. This is the
+transactional-outbox pattern: state first, side effect second, so a
+crash can delay a side effect but not erase it. Verified live
+2026-12-29: one process enqueued an alert in a file-backed database
+and exited without sending; a second process resumed it over real
+HTTP — the receiver got exactly one POST and the row ended `sent`,
+`attempts: 1`. Honest limit: alert rows have no claim/lease, so two
+workers draining in the same instant could both POST one alert —
+alerts are at-least-once, like deliveries themselves.
 
 **Why Fastify + node:sqlite?**
 Fastify is fast, typed, and small. `node:sqlite` ships with Node 22+, so
@@ -286,7 +305,14 @@ system breaks is part of engineering it.
 
 ## Numbers you can honestly cite
 
-- 80 automated tests, all passing; CI runs typecheck + tests on push.
+- 87 automated tests, all passing; CI runs typecheck + tests on push.
+  Seven cover the durable alert outbox: the payload round-trips
+  through the database pending and due, a trip's row ends `sent`
+  after one POST, a 400 ends it `dead` after one POST, an exhausted
+  transient budget ends it `dead` with the cumulative count, a fresh
+  worker resumes an alert a dead process left pending and never
+  re-sends it, and a resumed transient failure reschedules in the
+  row and lands when due with its remaining budget.
   Sixteen cover operator alerts: the payload carries no secret or event
   data, a configured secret produces a signature the delivery verifier
   accepts (and a wrong secret fails), non-2xx and network failures

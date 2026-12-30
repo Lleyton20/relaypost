@@ -38,9 +38,11 @@ are no native dependencies). Requires Node 22+.
 - **Operator alerts** — when the breaker trips, one signed alert POST
   goes to the operator's own webhook (`RELAYPOST_ALERT_WEBHOOK_URL`),
   carrying only which endpoint died and when — never an event payload
-  or a secret; transient alert failures (network, 429, 5xx) retry with
-  jittered backoff up to a bounded budget, and a failed alert is logged
-  and never changes a delivery outcome
+  or a secret; the alert is written to a **durable outbox** table
+  before the first POST, transient failures (network, 429, 5xx) retry
+  with jittered backoff up to a bounded, persisted budget, and any
+  worker can resume an alert a crashed process left pending — a failed
+  alert is logged and never changes a delivery outcome
 - **Docker-ready** — a pinned Node 22 image (non-root user, `/health`
   healthcheck, SQLite on a named volume) plus a Compose stack that runs
   RelayPost and the demo receiver with one command
@@ -90,7 +92,7 @@ one structured JSON log line, and `/metrics` summarizes the run.
 npm install
 npm run demo     # self-contained: boots RelayPost + a flaky receiver,
                  # publishes an event, retries until it lands
-npm test         # 80 tests
+npm test         # 87 tests
 npm start        # API only (enqueues) — plus, in a second terminal:
 npm run worker   # worker process that claims and delivers jobs
 ```
@@ -217,7 +219,22 @@ flowchart LR
    (`endpoint_alert_retry_scheduled`) and the final log line carries
    the real attempt count. An alert that still fails is logged
    (`endpoint_alert_failed`) and swallowed — alerting never changes a
-   delivery outcome. Verified live 2026-12-20 against a real local HTTP receiver (threshold set
+   delivery outcome.
+8. **Durable alert outbox.** Since 2026-12-29 the alert is a row in
+   the `alert_outbox` table *before* the first POST: status, POSTs
+   made, last status/error, and the next-attempt time all live in
+   SQLite. The tripping worker drains its row immediately (the retry
+   loop above, with each retry's schedule written to the row before
+   the wait), and every worker tick also drains due pending rows — so
+   a process that exits mid-send or mid-backoff loses nothing: the
+   next worker resumes the alert and spends only the POST budget it
+   has left (`RELAYPOST_ALERT_MAX_ATTEMPTS` counts across processes).
+   A row ends `sent` or `dead` (rejected, or budget spent) and is
+   never sent again. Verified live 2026-12-29 with a file-backed
+   database over real HTTP: one process enqueued an alert and exited
+   without sending (simulated crash); a second process resumed it,
+   the receiver got exactly 1 POST, and the row ended `sent` with
+   `attempts: 1`. Verified live 2026-12-20 against a real local HTTP receiver (threshold set
    to 1 for the check; IDs shortened):
 
    ```text
@@ -369,7 +386,8 @@ auto-disable an endpoint; default 3, 0 = never),
 breaker trips; unset = log + metrics only; must be http(s) when set),
 `RELAYPOST_ALERT_WEBHOOK_SECRET` (optional secret that HMAC-signs
 alerts), `RELAYPOST_ALERT_MAX_ATTEMPTS` (total alert POSTs including
-the first try; default 3, 1 = no retries), and
+the first try, counted on the outbox row across all processes;
+default 3, 1 = no retries), and
 `RELAYPOST_ALERT_BACKOFF_BASE_MS` / `RELAYPOST_ALERT_BACKOFF_CAP_MS`
 (alert-retry backoff; defaults 1000 / 30000). The alert URL is operator configuration, not a
 user-registered endpoint, so it is deliberately not SSRF-checked — an
@@ -437,9 +455,10 @@ API and worker tiers are separate processes; several workers can share
 the store). It does
 not include: multi-tenancy, endpoint health dashboards, payload
 schema validation, or ordering guarantees across events. Alert
-retries are bounded and in-process: if the process exits while an
-alert is backing off, that alert is lost — the trip itself stays
-visible in logs and metrics, but there is no durable alert outbox. Events
+delivery is durable (the outbox above), but alert rows carry no
+claim/lease: two workers draining the outbox in the same instant
+could both POST the same alert, so alert receivers should treat
+alerts as at-least-once, like deliveries. Events
 published while an endpoint is disabled are stored but not fanned out
 to it — re-enabling does not backfill them. SSRF protection
 is included (see above) with one named residual risk: validated-address
@@ -453,7 +472,7 @@ npm test           # node:test via tsx
 npm run typecheck
 ```
 
-80 tests cover signature round-trip/tampering/replay-window, backoff
+87 tests cover signature round-trip/tampering/replay-window, backoff
 ceilings/cap/jitter spread, API auth, endpoint validation, subscription
 fan-out, idempotent publish, retry-then-succeed, dead-letter + replay with
 history preserved, network-error attempts, the attempt-log API,
@@ -481,7 +500,13 @@ leaving the delivery outcome untouched), and alert retries (only
 network/429/5xx retry, a 400 is sent exactly once, backoff delays are
 the hand-computed jittered values, an exhausted budget returns the
 real attempt count, and a deliverer-level retry that lands on the
-second POST). Delivery tests run against a
+second POST), and the durable alert outbox (the row is persisted
+before any POST, a sent alert is never re-sent, a 400 ends the row
+dead after one POST, an exhausted transient budget ends it dead with
+the cumulative count, an alert left pending by a dead process is
+resumed by a fresh worker, and a resumed transient failure
+reschedules in the row and spends its remaining budget when due).
+Delivery tests run against a
 real local HTTP receiver, not mocks.
 
 ## Project layout
@@ -490,7 +515,7 @@ real local HTTP receiver, not mocks.
 src/
   config.ts     environment configuration
   db.ts         SQLite schema
-  store.ts      persistence: endpoints, events, deliveries, attempts
+  store.ts      persistence: endpoints, events, deliveries, attempts, alert outbox
   signing.ts    HMAC-SHA256 signing + verification
   backoff.ts    exponential backoff with full jitter
   deliverer.ts  delivery worker (in-process scan + distributed claim modes)

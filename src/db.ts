@@ -59,6 +59,21 @@ export function openDb(path: string): Db {
     );
     CREATE INDEX IF NOT EXISTS idx_attempts_delivery
       ON delivery_attempts (delivery_id, attempt_number);
+
+    CREATE TABLE IF NOT EXISTS alert_outbox (
+      id              TEXT PRIMARY KEY,
+      endpoint_id     TEXT NOT NULL,
+      payload         TEXT NOT NULL,      -- JSON EndpointDisabledAlert
+      status          TEXT NOT NULL CHECK (status IN ('pending','sent','dead')),
+      attempts        INTEGER NOT NULL DEFAULT 0,  -- POSTs made, across all processes
+      next_attempt_at INTEGER NOT NULL,   -- epoch ms; a worker drains rows due by now
+      last_status_code INTEGER,           -- NULL when the last POST got no response
+      last_error      TEXT,               -- NULL after a successful POST
+      created_at      INTEGER NOT NULL,
+      updated_at      INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_alert_outbox_due
+      ON alert_outbox (status, next_attempt_at);
   `);
   // Migration for databases created before worker leases existed:
   // CREATE TABLE IF NOT EXISTS leaves an old table untouched, so add

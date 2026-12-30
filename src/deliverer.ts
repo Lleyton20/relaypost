@@ -6,11 +6,13 @@ import { backoffDelayMs } from "./backoff.js";
 import { signPayload } from "./signing.js";
 import {
   buildEndpointDisabledAlert,
-  sendEndpointDisabledAlertWithRetries,
+  isRetryableAlertFailure,
+  sendEndpointDisabledAlert,
   type AlertFetchFn,
+  type AlertResult,
 } from "./alerts.js";
 import { validateEndpointUrl, type ResolveFn } from "./ssrf.js";
-import type { Delivery, Store } from "./store.js";
+import type { AlertOutboxRecord, Delivery, Store } from "./store.js";
 
 export type FetchFn = typeof fetch;
 
@@ -111,6 +113,11 @@ export class Deliverer {
     if (this.running) return 0; // never overlap ticks
     this.running = true;
     try {
+      // Resume any breaker alert a previous process left pending in the
+      // outbox (it exited mid-send or mid-backoff) before new deliveries.
+      await this.processDueAlerts().catch((err) =>
+        this.log("error", "alert_outbox_error", { error: String(err) }),
+      );
       if (this.distributed) return await this.processClaimed();
       const due = this.store.dueDeliveries(this.now());
       for (const delivery of due) {
@@ -325,63 +332,173 @@ export class Deliverer {
     }
   }
 
+  /** POST one outbox alert once. Never throws (see alerts.ts). */
+  private async sendAlertOnce(record: AlertOutboxRecord): Promise<AlertResult> {
+    return sendEndpointDisabledAlert(record.alert, {
+      url: this.config.alertWebhookUrl ?? "",
+      secret: this.config.alertWebhookSecret,
+      fetchFn: this.alertFetchFn,
+      now: this.now,
+      timeoutMs: this.config.deliveryTimeoutMs,
+    });
+  }
+
+  /**
+   * Persist one alert POST's outcome on its outbox row and decide what
+   * happens next: `sent` (delivered), `dead` (the receiver actively
+   * rejected it, or the cumulative POST budget — `alertMaxAttempts`
+   * across ALL processes — is spent), or `pending` with a jittered
+   * backoff `nextAttemptAt` (transient failure, budget remains). The
+   * schedule is written BEFORE any waiting, so a process that exits
+   * mid-backoff leaves a due-later row, not a lost alert.
+   */
+  private persistAlertResult(
+    record: AlertOutboxRecord,
+    result: AlertResult,
+  ): { status: "sent" | "dead" | "pending"; attempts: number; delayMs: number } {
+    const now = this.now();
+    const attempts = record.attempts + result.attempts;
+    if (result.delivered) {
+      this.store.recordAlertOutcome(
+        record.id,
+        {
+          status: "sent",
+          attempts,
+          nextAttemptAt: record.nextAttemptAt,
+          lastStatusCode: result.statusCode,
+          lastError: null,
+        },
+        now,
+      );
+      return { status: "sent", attempts, delayMs: 0 };
+    }
+    if (!isRetryableAlertFailure(result) || attempts >= this.config.alertMaxAttempts) {
+      this.store.recordAlertOutcome(
+        record.id,
+        {
+          status: "dead",
+          attempts,
+          nextAttemptAt: record.nextAttemptAt,
+          lastStatusCode: result.statusCode,
+          lastError: result.error,
+        },
+        now,
+      );
+      return { status: "dead", attempts, delayMs: 0 };
+    }
+    const delayMs = backoffDelayMs(
+      attempts,
+      this.config.alertBackoffBaseMs,
+      this.config.alertBackoffCapMs,
+      this.random,
+    );
+    this.store.recordAlertOutcome(
+      record.id,
+      {
+        status: "pending",
+        attempts,
+        nextAttemptAt: now + delayMs,
+        lastStatusCode: result.statusCode,
+        lastError: result.error,
+      },
+      now,
+    );
+    return { status: "pending", attempts, delayMs };
+  }
+
+  private logAlertOutcome(
+    endpointId: string,
+    result: AlertResult,
+    outcome: { status: "sent" | "dead" | "pending"; attempts: number; delayMs: number },
+  ): void {
+    if (outcome.status === "sent") {
+      this.log("info", "endpoint_alert_sent", {
+        endpointId,
+        statusCode: result.statusCode,
+        attempts: outcome.attempts,
+      });
+    } else if (outcome.status === "dead") {
+      this.log("warn", "endpoint_alert_failed", {
+        endpointId,
+        statusCode: result.statusCode,
+        error: result.error,
+        attempts: outcome.attempts,
+      });
+    } else {
+      this.log("info", "endpoint_alert_retry_scheduled", {
+        endpointId,
+        attempt: outcome.attempts,
+        nextAttempt: outcome.attempts + 1,
+        delayMs: outcome.delayMs,
+        statusCode: result.statusCode,
+        error: result.error,
+      });
+    }
+  }
+
+  /**
+   * Drain due pending alerts from the outbox, one POST each: a resumed
+   * alert that fails transiently is rescheduled in the row (never slept
+   * on here), so a worker tick is never blocked by alert backoff. This
+   * is what makes the outbox durable — any worker process, including a
+   * restarted one, picks up alerts an earlier process left behind.
+   * Returns how many alerts were attempted.
+   */
+  async processDueAlerts(): Promise<number> {
+    if (!this.config.alertWebhookUrl) return 0;
+    let attempted = 0;
+    for (const due of this.store.dueAlerts(this.now())) {
+      const result = await this.sendAlertOnce(due);
+      const outcome = this.persistAlertResult(due, result);
+      this.logAlertOutcome(due.endpointId, result, outcome);
+      attempted += 1;
+    }
+    return attempted;
+  }
+
   /**
    * Tell the operator their endpoint was just auto-disabled, if an
    * alert webhook is configured. Runs only on the trip itself (the
    * store returns `autoDisabled` exactly once), so re-enabling and
    * tripping again alerts again, but continued failures while already
-   * disabled do not spam. The alert itself retries transient failures
-   * (network error, 429, 5xx) with jittered backoff up to
-   * `alertMaxAttempts` total POSTs; a receiver that actively rejects it
-   * (other 4xx) is not re-sent to. An alert that still fails is logged
-   * and swallowed — alerting must never change a delivery outcome.
+   * disabled do not spam.
+   *
+   * The alert is written to the durable outbox BEFORE the first POST,
+   * then drained immediately with the same retry policy as before:
+   * transient failures (network error, 429, 5xx) retry with jittered
+   * backoff up to `alertMaxAttempts` total POSTs — now counted on the
+   * outbox row across processes — and a receiver that actively rejects
+   * it (other 4xx) is not re-sent to. Before each backoff wait the row
+   * is already rescheduled, so if this process exits mid-backoff the
+   * alert survives and a later worker tick resumes it
+   * (`processDueAlerts`). An alert that still fails is logged and
+   * swallowed — alerting must never change a delivery outcome.
    */
   private async notifyEndpointDisabled(endpointId: string): Promise<void> {
     const url = this.config.alertWebhookUrl;
     if (!url) return;
     const endpoint = this.store.getEndpoint(endpointId);
     if (!endpoint) return;
-    const result = await sendEndpointDisabledAlertWithRetries(
+    let record = this.store.enqueueAlert(
       buildEndpointDisabledAlert(
         endpoint,
         this.config.endpointFailureThreshold,
         endpoint.disabledAt ?? this.now(),
       ),
-      {
-        url,
-        secret: this.config.alertWebhookSecret,
-        fetchFn: this.alertFetchFn,
-        now: this.now,
-        timeoutMs: this.config.deliveryTimeoutMs,
-        maxAttempts: this.config.alertMaxAttempts,
-        backoffBaseMs: this.config.alertBackoffBaseMs,
-        backoffCapMs: this.config.alertBackoffCapMs,
-        random: this.random,
-        sleep: this.alertSleep,
-        onRetry: (info) =>
-          this.log("info", "endpoint_alert_retry_scheduled", {
-            endpointId,
-            attempt: info.failedAttempt,
-            nextAttempt: info.nextAttempt,
-            delayMs: info.delayMs,
-            statusCode: info.statusCode,
-            error: info.error,
-          }),
-      },
+      this.now(),
     );
-    if (result.delivered) {
-      this.log("info", "endpoint_alert_sent", {
-        endpointId,
-        statusCode: result.statusCode,
-        attempts: result.attempts,
-      });
-    } else {
-      this.log("warn", "endpoint_alert_failed", {
-        endpointId,
-        statusCode: result.statusCode,
-        error: result.error,
-        attempts: result.attempts,
-      });
+    const sleep =
+      this.alertSleep ??
+      ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+    for (;;) {
+      const result = await this.sendAlertOnce(record);
+      const outcome = this.persistAlertResult(record, result);
+      this.logAlertOutcome(endpointId, result, outcome);
+      if (outcome.status !== "pending") return;
+      await sleep(outcome.delayMs);
+      const fresh = this.store.getAlert(record.id);
+      if (!fresh || fresh.status !== "pending") return;
+      record = fresh;
     }
   }
 }
